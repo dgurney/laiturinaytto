@@ -585,13 +585,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => return Err(format!("Unknown option {arg}. See --help.").into()),
         }
     }
+    let viewport = egui::ViewportBuilder::default()
+        .with_app_id(env!("CARGO_PKG_NAME"))
+        .with_decorations(false)
+        .with_min_inner_size([900., 204.])
+        .with_inner_size([width, width / Appearance::default().aspect()])
+        .with_fullscreen(fullscreen);
+    // Keep the system icon instead of replacing it with the egui logo in the Dock.
+    #[cfg(target_os = "macos")]
+    let viewport = viewport.with_icon(egui::IconData::default());
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_app_id(env!("CARGO_PKG_NAME"))
-            .with_decorations(false)
-            .with_min_inner_size([900., 204.])
-            .with_inner_size([width, width / Appearance::default().aspect()])
-            .with_fullscreen(fullscreen),
+        viewport,
         persist_window: false,
         centered: true,
         ..Default::default()
