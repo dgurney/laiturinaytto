@@ -4,6 +4,10 @@ use dbus::{
     arg::{PropMap, prop_cast},
     blocking::{Connection, stdintf::org_freedesktop_dbus::Properties},
 };
+use icu_normalizer::{
+    ComposingNormalizer,
+    properties::{CanonicalCombiningClassMap, CanonicalDecomposition, Decomposed},
+};
 use std::{
     sync::{Arc, Mutex},
     thread,
@@ -124,6 +128,60 @@ const STEP: usize = 3;
 const HOLD: f64 = 5.;
 const INTERVAL: f64 = 2.5;
 
+fn display_text(line: &str) -> Vec<char> {
+    let line = line.replace('\u{200b}', "");
+    let classes = CanonicalCombiningClassMap::new();
+    let decomposition = CanonicalDecomposition::new();
+    let mut text = Vec::new();
+    // Compose first so the sign's Nordic letters survive even in decomposed tags.
+    for mut c in ComposingNormalizer::new_nfc().normalize_iter(line.trim().chars()) {
+        if classes.get_u8(c) != 0 {
+            continue;
+        }
+        // Removing a mark from a symbol can reverse its meaning, e.g. ≠ becomes =.
+        while c.is_alphabetic()
+            && !matches!(c, 'Å' | 'Ä' | 'Ö' | 'å' | 'ä' | 'ö')
+            && let Decomposed::Expansion(base, mark) = decomposition.decompose(c)
+            && classes.get_u8(mark) != 0
+        {
+            c = base;
+        }
+        let replacement = match c {
+            'Ø' => "O",
+            'ø' => "o",
+            'Æ' => "AE",
+            'æ' => "ae",
+            'Œ' => "OE",
+            'œ' => "oe",
+            'ẞ' => "SS",
+            'ß' => "ss",
+            'Ð' | 'Đ' => "D",
+            'ð' | 'đ' => "d",
+            'Þ' => "TH",
+            'þ' => "th",
+            'Ł' => "L",
+            'ł' => "l",
+            'ı' => "i",
+            '…' => "...",
+            '«' | '»' | '„' | '‟' => "\"",
+            '‹' | '›' | '‚' | '‛' => "'",
+            '‐' | '‑' | '‒' | '−' => "-",
+            '≠' => "!=",
+            '≮' => ">=",
+            '≯' => "<=",
+            '♯' => "#",
+            '♭' => "b",
+            c if c.is_whitespace() => " ",
+            _ => {
+                text.push(c);
+                continue;
+            }
+        };
+        text.extend(replacement.chars());
+    }
+    text
+}
+
 #[derive(Default)]
 struct Scroll {
     text: Vec<char>,
@@ -136,7 +194,7 @@ struct Scroll {
 impl Scroll {
     fn new(line: &str) -> Self {
         let mut row = Self {
-            text: line.trim().chars().collect(),
+            text: display_text(line),
             ..Self::default()
         };
         if !row.text.is_empty() {
@@ -342,6 +400,94 @@ mod tests {
         assert_eq!(read(&properties).times(0.), [None, Some(375)]);
         properties.insert("PlaybackStatus".into(), property("Stopped".to_owned()));
         assert!(Track::read("test", &properties).is_none());
+    }
+
+    #[test]
+    fn playback_uses_base_letters_for_unsupported_accents() {
+        let latest = Arc::new(Mutex::new(Some(Sample {
+            track: Track {
+                lines: ["Oxygène".into(), "Équinoxe".into()],
+                ..Track::default()
+            },
+            at: Instant::now(),
+        })));
+        let mut music = Music::with_feed(latest);
+        music.advance(0.);
+        music.advance(2.);
+        music.advance(2.);
+        let mut rom = Machine::boot();
+        assert_eq!(
+            music.link.display().lines,
+            [
+                rom.text(0, " Oxygene", '0', 'l'),
+                rom.text(1, " Equinoxe", '0', 'l'),
+            ]
+        );
+    }
+
+    #[test]
+    fn accents_take_no_extra_space_and_preserve_native_letters() {
+        for (tag, expected) in [
+            ("A\u{30a}ke, O\u{308}rjan", " Åke, Örjan"),
+            ("Cafe\u{301} del Mar", " Cafe del Mar"),
+            ("ÅÄÖ åäö Ǻ ǻ", " ÅÄÖ åäö Å å"),
+            ("Beyoncé, Tiësto", " Beyonce, Tiesto"),
+            ("São, ệ, x\u{301}", " Sao, e, x"),
+        ] {
+            assert_eq!(Scroll::new(tag).visible, expected, "{tag}");
+        }
+    }
+
+    #[test]
+    fn zero_width_spaces_do_not_affect_spacing_or_accents() {
+        let row = Scroll::new("\u{200b} A\u{200b}\u{30a}k\u{200b}e\u{a0}\u{200b} Ö \u{200b}");
+        assert_eq!(row.visible, " Åke  Ö");
+        assert!(Scroll::new("\u{200b}").visible.is_empty());
+    }
+
+    #[test]
+    fn playback_substitutions_preserve_case_and_negation() {
+        for (tag, expected) in [
+            ("Øø Ææ ßẞ Ðð Þþ", "Oo AEae ssSS Dd THth"),
+            ("Œœ Łł Đđ ı", "OEoe Ll Dd i"),
+            ("Ǿǿ Ǽǽ", "Oo AEae"),
+            ("«Été…»\u{a0}‹live›", "\"Ete...\" 'live'"),
+            ("‐‑− ≠ ≮ ≯", "--- != >= <="),
+            ("F♯ B♭", "F# Bb"),
+        ] {
+            assert_eq!(
+                display_text(tag).iter().collect::<String>(),
+                expected,
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn playback_combines_new_mappings_with_the_packet_encoder() {
+        let mut rom = Machine::boot();
+        for (tag, expected) in [
+            ("„L’été…“ — Björk", " \"L'ete...\" - Björk"),
+            ("♪♫♬ 🎵 東京 Ω", " ??? ? ?? ?"),
+        ] {
+            let row = Scroll::new(tag);
+            assert_eq!(
+                rom.text(0, &row.visible, '0', 'l'),
+                rom.text(0, expected, '0', 'l'),
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn scroll_measures_expanded_letters_and_punctuation() {
+        let mut row = Scroll::new(&format!("{}Æ…", "W".repeat(18)));
+        assert!(row.end < row.text.len());
+        row.step();
+        assert_eq!(row.visible, format!(" {}AE..", "W".repeat(15)));
+        row.step();
+        assert_eq!(row.visible, format!(" {}AE...", "W".repeat(12)));
+        assert_eq!(row.end, row.text.len());
     }
 
     #[test]
