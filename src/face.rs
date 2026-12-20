@@ -127,8 +127,12 @@ impl Canvas<'_> {
 // anti-aliasing seams where two lit electrodes share a diagonal edge.
 const COL_W: usize = 20;
 const COL_H: usize = 118;
-// Blank rows isolate the two strips when OpenGL builds the mipmaps.
-const STRIP: usize = 128;
+// Stop at the last electrode so filtering can't darken the rim beyond it.
+const MODULE_W: usize = 23 * COL_W + 200 * COL_W / 250;
+const MODULE_SIZE: Vec2 = vec2(MODULE_W as f32 / COL_W as f32, COL_H as f32 / COL_W as f32);
+// Transparent padding keeps mipmap filtering from sampling adjacent modules.
+const TILE_W: usize = MODULE_W.next_power_of_two();
+const TILE_H: usize = COL_H.next_power_of_two();
 const LCD_OPTIONS: egui::TextureOptions = egui::TextureOptions {
     mipmap_mode: Some(egui::TextureFilter::Linear),
     ..egui::TextureOptions::LINEAR
@@ -174,7 +178,7 @@ fn lcd_image(display: &Display) -> egui::ColorImage {
             })
             .collect()
     });
-    let mut image = egui::ColorImage::filled([COL_W * 120, STRIP * 2], Color32::TRANSPARENT);
+    let mut image = egui::ColorImage::filled([TILE_W * 5, TILE_H * 2], Color32::TRANSPARENT);
     let colors = [0, 64, 127, 191, 255].map(|a| Color32::from_rgba_unmultiplied(25, 26, 23, a));
     for row in 0..2 {
         let columns = display.lines[row]
@@ -184,9 +188,10 @@ fn lcd_image(display: &Display) -> egui::ColorImage {
             if word == 0 {
                 continue;
             }
+            let x = i / 24 * TILE_W + i % 24 * COL_W;
             for (p, samples) in MASKS.iter().enumerate() {
                 let coverage = samples.iter().filter(|&&m| m & word != 0).count();
-                image[(i * COL_W + p % COL_W, row * STRIP + p / COL_W)] = colors[coverage];
+                image[(x + p % COL_W, row * TILE_H + p / COL_W)] = colors[coverage];
             }
         }
     }
@@ -215,10 +220,11 @@ impl Appearance {
             return None;
         }
         let u = (x % STEP_X) / PITCH;
-        let v = (y % STEP_Y) / PITCH * 250.;
-        if u >= 24. || v >= 1475. {
+        let v = (y % STEP_Y) / PITCH;
+        if u >= MODULE_SIZE.x || v >= MODULE_SIZE.y {
             return None;
         }
+        let v = v * 250.;
         let col = (x / STEP_X) as usize * 24 + u as usize;
         let col = if self.info_left {
             (col + 96) % 120
@@ -298,11 +304,14 @@ impl Face {
                 };
                 let uv = Rect::from_min_size(
                     pos2(module as f32 / 5., row as f32 / 2.),
-                    vec2(0.2, COL_H as f32 / (2 * STRIP) as f32),
+                    vec2(
+                        MODULE_W as f32 / (5 * TILE_W) as f32,
+                        COL_H as f32 / (2 * TILE_H) as f32,
+                    ),
                 );
                 let dst = Rect::from_min_size(
                     c.at(x + MODULE_X + STEP_X * slot as f32, y),
-                    vec2(24., 5.9) * PITCH * scale,
+                    MODULE_SIZE * PITCH * scale,
                 );
                 painter.image(texture.id(), dst, uv, Color32::WHITE);
             }
@@ -494,14 +503,39 @@ mod tests {
     }
 
     #[test]
-    fn blank_time_strip_has_a_gutter() {
-        let frame = Display {
-            info: [0x7fffff; 48],
+    fn last_column_stops_before_the_divider() {
+        let style = Appearance {
+            layout: Layout::NoClock,
             ..Default::default()
         };
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(SIGN as f32, HEIGHT as f32));
+        for row in 0..2 {
+            let y = MODULE_Y + row as f32 * STEP_Y + 4.;
+            for slot in 0..5 {
+                let edge = 360. + slot as f32 * STEP_X;
+                let last = style.hit(rect, pos2(edge - 0.5, y), true).unwrap();
+                assert_eq!((last.0, last.1), (slot * 24 + 23, row));
+                assert_ne!(last.2, 0);
+                assert_eq!(style.hit(rect, pos2(edge, y), false), None);
+            }
+        }
+    }
+
+    #[test]
+    fn lcd_modules_have_transparent_gutters() {
+        let frame = Display {
+            lines: [[0x7fffff; 96]; 2],
+            info: [0x7fffff; 48],
+        };
         let lcd = lcd_image(&frame);
-        for y in COL_H..STRIP {
-            assert_eq!(lcd[(100 * COL_W, y)], Color32::TRANSPARENT);
+        assert!(lcd.width() > 5 * MODULE_W);
+        assert!(lcd.height() > 2 * COL_H);
+        for y in 0..lcd.height() {
+            for x in 0..lcd.width() {
+                if x % TILE_W >= MODULE_W || y % TILE_H >= COL_H {
+                    assert_eq!(lcd[(x, y)], Color32::TRANSPARENT);
+                }
+            }
         }
     }
 }
