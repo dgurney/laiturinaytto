@@ -1,0 +1,623 @@
+mod art;
+mod commands;
+mod controls;
+mod demo;
+mod face;
+mod hsl;
+mod live;
+mod machine;
+#[cfg(target_os = "linux")]
+mod music;
+mod service;
+mod speech;
+
+use chrono::{Timelike, Utc};
+use chrono_tz::Europe::Helsinki;
+use commands::Command;
+use controls::Tab;
+use eframe::egui::{self, Color32, Key, ViewportCommand, vec2};
+use face::{Appearance, Face};
+use service::{Clock, Content, Custom, Mode, Platform, Schedule, Source};
+use speech::{PHRASES, Phrase, Playback};
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc::Receiver,
+    time::{Duration, Instant},
+};
+
+const DEFAULT_WIDTH: f32 = 1322.;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Settings {
+    schedule: Schedule,
+    appearance: Appearance,
+    volume: f32,
+    draft: Custom,
+    demo_path: Option<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            schedule: Default::default(),
+            appearance: Default::default(),
+            volume: 0.6,
+            draft: Default::default(),
+            demo_path: demo::default_path().filter(|path| path.is_file()),
+        }
+    }
+}
+
+struct App {
+    face: Face,
+    appearance: Appearance,
+    platform: Platform,
+    draft: Custom,
+    clock: Clock,
+    demo: Option<demo::Player>,
+    demo_path: Option<PathBuf>,
+    demo_error: String,
+    audio: Option<Playback>,
+    audio_error: String,
+    image_error: String,
+    drawing: bool,
+    volume: f32,
+    input: Option<Receiver<Command>>,
+    last: Instant,
+    controls: bool,
+    tab: Tab,
+    confirm_reset: bool,
+    persist: bool,
+    pinned: bool,
+    width: f32,
+}
+
+impl App {
+    fn new(settings: Settings, persist: bool, input: Option<Receiver<Command>>) -> Self {
+        Self {
+            platform: Platform::new(settings.schedule),
+            appearance: settings.appearance,
+            face: Face::default(),
+            draft: settings.draft,
+            clock: Clock::System,
+            demo: None,
+            demo_path: settings.demo_path,
+            demo_error: String::new(),
+            volume: settings.volume,
+            audio: None,
+            audio_error: String::new(),
+            image_error: String::new(),
+            drawing: false,
+            last: Instant::now(),
+            controls: false,
+            tab: Tab::Departures,
+            confirm_reset: false,
+            persist,
+            pinned: false,
+            width: DEFAULT_WIDTH,
+            input,
+        }
+    }
+
+    fn full_reset(&mut self, ctx: &egui::Context) {
+        if self.pinned {
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+        }
+        if fullscreen(ctx) {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        }
+        ctx.data_mut(|data| data.remove_by_type::<egui::text_edit::TextEditState>());
+        *self = Self::new(Settings::default(), self.persist, self.input.take());
+        self.resize(ctx);
+        ctx.request_repaint();
+    }
+
+    fn play(&mut self, phrase: Phrase) {
+        self.audio = None;
+        self.audio_error.clear();
+        match Playback::start(phrase, self.volume) {
+            Ok(audio) => self.audio = Some(audio),
+            Err(error) => {
+                self.audio_error = format!("Audio output failed ({error:?})");
+                eprintln!("{}", self.audio_error);
+                self.controls = true;
+                self.tab = Tab::Audio;
+            }
+        }
+    }
+
+    fn clock_seconds(&self) -> u32 {
+        if self.platform.source.is_hsl() && self.clock == Clock::System {
+            Utc::now()
+                .with_timezone(&Helsinki)
+                .num_seconds_from_midnight()
+        } else {
+            self.clock.seconds() as u32
+        }
+    }
+
+    fn show_service(&mut self) {
+        if !self.platform.source.is_loop() {
+            self.audio = None;
+        }
+        if !matches!(self.platform.mode, Mode::Boot(_)) {
+            self.platform.mode = Mode::Service;
+        }
+        self.tab = Tab::Departures;
+    }
+
+    fn play_demo(&mut self, path: Option<PathBuf>) -> Result<(), String> {
+        let path = path
+            .or_else(|| self.demo_path.clone())
+            .ok_or("Supply sooda’s release ZIP, demo.hex, or the converted BIN file.")?;
+        let firmware = demo::Firmware::load(&path)?;
+        self.demo_path = Some(path);
+        self.demo_error.clear();
+        self.audio = None;
+        self.drawing = false;
+        self.confirm_reset = false;
+        self.tab = Tab::Demo;
+        self.demo = Some(demo::Player::new(firmware, self.volume));
+        Ok(())
+    }
+
+    fn execute(&mut self, ctx: &egui::Context, cmd: Command) {
+        if let Some(player) = &self.demo {
+            match cmd {
+                Command::Pause(paused) => return player.pause(paused),
+                Command::Demo(None) => return player.restart(),
+                Command::Clock(_) | Command::Quit => {}
+                _ => self.demo = None,
+            }
+        }
+        match cmd {
+            Command::Live(layout) => {
+                if let Source::Hsl(live) = &mut self.platform.source {
+                    live.station.set_layout(layout);
+                } else {
+                    let mut live = live::Live::new();
+                    live.station.set_layout(layout);
+                    self.platform.source = Source::Hsl(Box::new(live));
+                }
+                self.show_service();
+            }
+            #[cfg(target_os = "linux")]
+            Command::Mpris => {
+                if !matches!(self.platform.source, Source::Mpris(_)) {
+                    self.platform.source = Source::Mpris(Box::new(music::Music::new()));
+                }
+                self.show_service();
+            }
+            Command::Loop => {
+                self.platform.source = Source::Loop;
+                self.show_service();
+            }
+            Command::Demo(path) => {
+                if let Err(error) = self.play_demo(path) {
+                    eprintln!("{error}");
+                    self.demo_error = error;
+                    self.controls = true;
+                    self.tab = Tab::Demo;
+                }
+            }
+            Command::Packet(packet) => self.platform.packet(packet),
+            Command::Frame(frame) => {
+                self.platform.art = *frame;
+                self.platform.mode = Mode::Artwork;
+            }
+            Command::Image(path) => {
+                self.image_error.clear();
+                match machine::Display::from_png(&path, self.appearance.info_left) {
+                    Ok(frame) => {
+                        self.platform.art = frame;
+                        self.platform.mode = Mode::Artwork;
+                        self.controls = false;
+                    }
+                    Err(e) => {
+                        self.image_error = format!("Could not read the image ({e})");
+                        eprintln!("{}", self.image_error);
+                        self.controls = true;
+                        self.tab = Tab::Pixels;
+                    }
+                }
+            }
+            Command::Show(n, time, train) => self.platform.select(n, time, train),
+            Command::Text(text) => {
+                self.draft = text.clone();
+                let schedule = &mut self.platform.schedule;
+                schedule.list = vec![service::Service {
+                    content: Content::Custom(text),
+                    show_time: false,
+                    train: 0,
+                    ..Default::default()
+                }];
+                schedule.current = 0;
+                self.platform.restart();
+            }
+            Command::Say(p) => self.play(p),
+            Command::Stop => self.audio = None,
+            Command::Clock(clock) => self.clock = clock,
+            Command::Pause(p) => {
+                if self.platform.source.is_loop() {
+                    self.platform.schedule.paused = p;
+                    self.platform.mode = Mode::Service;
+                }
+            }
+            Command::Next => {
+                if self.platform.source.is_loop() {
+                    self.platform.next(1);
+                }
+            }
+            Command::Mode(mode) => self.platform.mode = mode,
+            Command::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
+        }
+    }
+
+    fn resize(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(
+            self.width,
+            self.width / self.appearance.aspect(),
+        )));
+    }
+
+    fn keys(&mut self, ctx: &egui::Context) {
+        let pressed = |key| ctx.input(|i| i.key_pressed(key));
+        if pressed(Key::F1) {
+            self.controls = !self.controls;
+        }
+        if pressed(Key::Escape) && self.drawing {
+            self.drawing = false;
+            return;
+        }
+        if pressed(Key::Escape) {
+            if self.controls {
+                self.controls = false;
+            } else if self.demo.is_some() {
+                self.demo = None;
+            } else if fullscreen(ctx) {
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            }
+        }
+        if pressed(Key::F11) {
+            toggle_fullscreen(ctx);
+        }
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        if pressed(Key::Plus) || pressed(Key::Equals) || pressed(Key::Minus) {
+            self.width =
+                (self.width + if pressed(Key::Minus) { -100. } else { 100. }).clamp(900., 3600.);
+            self.resize(ctx);
+        }
+        if let Some(player) = &self.demo {
+            if pressed(Key::Space) {
+                player.pause(!player.paused());
+            }
+            if pressed(Key::ArrowLeft) || pressed(Key::ArrowRight) {
+                player.seek(player.seconds() + if pressed(Key::ArrowLeft) { -5. } else { 5. });
+            }
+            return;
+        }
+        if pressed(Key::B) {
+            self.platform.mode = if self.platform.mode == Mode::Blank {
+                Mode::Service
+            } else {
+                Mode::Blank
+            };
+        }
+        if !self.platform.source.is_loop() {
+            return;
+        }
+        if pressed(Key::Space) {
+            self.platform.schedule.paused = !self.platform.schedule.paused;
+        }
+        if pressed(Key::N) {
+            self.platform.next(1);
+        }
+        if pressed(Key::A)
+            && let Some(p) = self.platform.schedule.active().phrase(&self.platform.bank)
+        {
+            self.play(p);
+        }
+    }
+}
+
+fn fullscreen(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
+}
+
+fn toggle_fullscreen(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen(ctx)));
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let now = Instant::now();
+        let dt = (now - self.last).as_secs_f64();
+        self.last = now;
+        if self.audio.as_ref().is_some_and(Playback::finished) {
+            self.audio = None;
+        }
+        self.clock.advance(dt);
+        if let Some(player) = &self.demo {
+            player.advance(dt);
+            if player.finished() {
+                self.demo = None;
+            }
+        }
+        if (self.demo.is_none() || !self.platform.source.is_loop())
+            && let Some(phrase) = self.platform.advance(dt)
+        {
+            self.play(phrase);
+        }
+        // Limit the work per frame even when a pipe has a continuous producer.
+        for _ in 0..8 {
+            let Some(cmd) = self.input.as_ref().and_then(|input| input.try_recv().ok()) else {
+                break;
+            };
+            self.execute(ctx, cmd);
+            ctx.request_repaint();
+        }
+        if let Some(path) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
+        {
+            let extension = path.extension().unwrap_or_default().to_ascii_lowercase();
+            if matches!(extension.to_str(), Some("zip" | "hex" | "bin")) {
+                self.execute(ctx, Command::Demo(Some(path)));
+                self.controls = self.demo.is_none();
+            } else {
+                self.execute(ctx, Command::Image(path));
+            }
+        }
+        if !self.confirm_reset {
+            self.keys(ctx);
+        }
+        if self.controls || self.platform.mode != Mode::Artwork {
+            self.drawing = false;
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(Color32::BLACK))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let mut appearance = self.appearance;
+                let display = if let Some(player) = &self.demo {
+                    if appearance.layout != face::Layout::NoClock {
+                        appearance.layout = face::Layout::Right;
+                    }
+                    appearance.info_left = true;
+                    appearance.track = 1;
+                    player.display().cloned().unwrap_or_default()
+                } else {
+                    if self.platform.source.is_hsl() {
+                        appearance.track = 2;
+                    }
+                    self.platform.frame()
+                };
+                self.face.paint(
+                    ui.painter(),
+                    rect,
+                    appearance,
+                    self.clock_seconds() / 60,
+                    &display,
+                );
+                let response =
+                    ui.interact(rect, ui.id().with("face"), egui::Sense::click_and_drag());
+                if self.drawing
+                    && let Some(point) = response
+                        .hover_pos()
+                        .or_else(|| response.interact_pointer_pos())
+                    && let Some((x, row, mask)) =
+                        self.appearance
+                            .hit(rect, point, ctx.input(|i| i.modifiers.shift))
+                {
+                    ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                    let column = self.platform.art.column(x, row);
+                    if response.clicked() || ctx.input(|i| i.pointer.primary_down()) {
+                        *column |= mask;
+                    } else if response.secondary_clicked()
+                        || ctx.input(|i| i.pointer.secondary_down())
+                    {
+                        *column &= !mask;
+                    }
+                    return;
+                }
+                if response.drag_started_by(egui::PointerButton::Primary) && !fullscreen(ctx) {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+                if response.clicked() || response.secondary_clicked() {
+                    if !self.controls
+                        && self.demo.is_none()
+                        && let Some(p) = response.interact_pointer_pos()
+                        && self.appearance.on_clock(rect, p)
+                    {
+                        self.tab = Tab::Clock;
+                    }
+                    self.controls = !self.controls;
+                }
+                if self.controls {
+                    self.overlay(ctx);
+                }
+            });
+        if self.confirm_reset && self.reset_dialog(ctx) {
+            self.full_reset(ctx);
+            if self.persist
+                && let Some(storage) = frame.storage_mut()
+            {
+                self.save(storage);
+                storage.flush();
+            }
+        }
+        if self.demo.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return;
+        }
+        let ms = if self.platform.moving()
+            || (self.platform.source.is_loop() && self.platform.schedule.speed > 1.)
+            || self.controls
+        {
+            60
+        } else if !self.platform.source.is_loop()
+            || self.platform.remaining < 60.
+            || self.audio.is_some()
+            || matches!(self.clock,Clock::Manual{speed,..} if speed>60.)
+        {
+            100
+        } else {
+            500
+        };
+        let delay = self.platform.wake_after().min(ms as f64 / 1000.);
+        ctx.request_repaint_after(Duration::from_secs_f64(delay));
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if self.persist {
+            eframe::set_value(
+                storage,
+                eframe::APP_KEY,
+                &Settings {
+                    schedule: self.platform.schedule.clone(),
+                    appearance: self.appearance,
+                    volume: self.volume,
+                    draft: self.draft.clone(),
+                    demo_path: self.demo_path.clone(),
+                },
+            );
+        }
+    }
+
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1).peekable();
+    let persist = args.len() == 0;
+    let mut width = DEFAULT_WIDTH;
+    let mut fullscreen = false;
+    let mut controls = false;
+    let mut stdin = false;
+    let mut queue = vec![];
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or_else(|| format!("{arg} requires a value"));
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("{}", commands::HELP);
+                return Ok(());
+            }
+            "--export-audio" => {
+                let path = value()?;
+                let dir = Path::new(&path);
+                std::fs::create_dir_all(dir)?;
+                for phrase in PHRASES {
+                    if dir.join(format!("{}.wav", phrase.code)).exists() {
+                        return Err(format!("{}.wav already exists in {path}", phrase.code).into());
+                    }
+                }
+                for phrase in PHRASES {
+                    phrase.export(dir)?;
+                }
+                return Ok(());
+            }
+            "--stdin" => stdin = true,
+            "--live" | "--live-two" | "--mpris" => queue.push(commands::parse(&arg[2..])?),
+            "--demo" => {
+                let path = args.next_if(|s| !s.starts_with('-')).map(PathBuf::from);
+                queue.push(Command::Demo(path));
+            }
+            "--width" => width = value()?.parse::<u16>()?.clamp(900, 3600) as f32,
+            "--fullscreen" => fullscreen = true,
+            "--controls" => controls = true,
+            "--show" | "--text" | "--clock" | "--say" | "--image" | "--packet" | "--scroll" => {
+                queue.push(commands::parse(&format!("{} {}", &arg[2..], value()?))?)
+            }
+            _ => return Err(format!("Unknown option {arg}. See --help.").into()),
+        }
+    }
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_app_id(env!("CARGO_PKG_NAME"))
+            .with_decorations(false)
+            .with_min_inner_size([900., 204.])
+            .with_inner_size([width, width / Appearance::default().aspect()])
+            .with_fullscreen(fullscreen),
+        persist_window: false,
+        centered: true,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Laiturinäyttö",
+        opts,
+        Box::new(move |cc| {
+            let ctx = &cc.egui_ctx;
+            controls::style(ctx);
+            let settings: Settings = cc
+                .storage
+                .filter(|_| persist)
+                .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
+                .unwrap_or_default();
+            let mut app = App::new(
+                settings,
+                persist,
+                stdin.then(|| commands::stdin(ctx.clone())),
+            );
+            app.controls = controls;
+            app.width = width;
+            if !fullscreen && app.appearance.layout == face::Layout::NoClock {
+                app.resize(ctx);
+            }
+            for cmd in queue {
+                if let Command::Demo(path) = cmd {
+                    app.play_demo(path)?;
+                } else {
+                    app.execute(ctx, cmd);
+                }
+            }
+            Ok(Box::new(app))
+        }),
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_reset_reboots_with_defaults_and_clears_temporary_records() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(Settings::default(), false, None);
+        let recall = || commands::parse("packet 0200400E000050000000").unwrap();
+        app.execute(&ctx, recall());
+        app.platform.advance(2.);
+        let original = app.platform.frame();
+        app.execute(&ctx, commands::parse("packet 1B00450DHello").unwrap());
+        app.execute(&ctx, recall());
+        app.platform.advance(4.);
+        assert_ne!(app.platform.frame(), original);
+
+        app.execute(&ctx, commands::parse("text Test|Test").unwrap());
+        app.execute(&ctx, commands::parse("clock 12:34").unwrap());
+        app.platform.schedule.paused = true;
+        app.platform.art.info[0] = 1;
+        app.appearance.layout = face::Layout::NoClock;
+        app.volume = 0.;
+        app.full_reset(&ctx);
+
+        let defaults = Settings::default();
+        assert!(!app.persist);
+        assert!(app.clock == Clock::System);
+        assert!(app.appearance == defaults.appearance);
+        assert!(app.draft == defaults.draft);
+        assert_eq!(app.volume, defaults.volume);
+        assert_eq!(app.platform.art, machine::Display::default());
+        assert!(app.platform.mode == Mode::Boot(0.));
+        app.platform.advance(machine::Machine::boot_duration());
+        assert!(app.platform.mode == Mode::Service);
+        assert!(app.platform.schedule.list == defaults.schedule.list);
+        assert!(!app.platform.schedule.paused);
+        app.execute(&ctx, recall());
+        app.platform.advance(2.);
+        assert_eq!(app.platform.frame(), original);
+    }
+}

@@ -1,0 +1,703 @@
+//! ULAM-H0G controller, modem UART, and the two LCD shift chains.
+mod ports;
+
+use crate::speech::Phrase;
+use ports::{Modem, SpeechPort, Timer};
+use std::{collections::VecDeque, sync::OnceLock};
+use x80_core::{
+    Bus, Control, MemoryAccess,
+    i8085::{I8085, Inputs},
+};
+
+const CPU_HZ: u64 = 3_072_000;
+const TIMER_HZ: u64 = 150;
+/// Two sets of 22 periods at the ROM's normal reload value.
+pub const MINUTE_SECONDS: f64 = 44. * 205. / TIMER_HZ as f64;
+const MODEM_POLL: u16 = 0x05a2;
+const PROGRAM: &[u8; 32768] = include_bytes!("../roms/program.bin");
+pub const TEXT: &[u8; 8192] = include_bytes!("../roms/textdata.bin");
+
+/// One LCD column has twelve upper and eleven lower electrodes, in wire order.
+pub type Line = [u32; 96];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Display {
+    pub lines: [Line; 2],
+    pub info: [u32; 48],
+}
+
+impl Default for Display {
+    fn default() -> Self {
+        Self {
+            lines: [[0; 96]; 2],
+            info: [0; 48],
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Lcd {
+    data: u8,
+    control: u8,
+    upper: Vec<u8>,
+    lower: Vec<u8>,
+    front: Display,
+    startup: Vec<(u64, Line)>,
+    #[cfg(test)]
+    transfers: Vec<u64>,
+    booting: bool,
+}
+
+impl Lcd {
+    fn clock(&mut self, value: u8) {
+        let edges = value & !self.control;
+        self.control = value;
+        if edges & 1 != 0 {
+            self.upper.push(self.data & 1);
+        }
+        if edges & 2 != 0 {
+            self.lower.push(self.data & 1);
+        }
+    }
+
+    fn data(&mut self, value: u8, now: u64) {
+        self.data = value;
+        let row = value >> 1;
+        if row == 0 {
+            return;
+        }
+        if self.control & 4 == 0 {
+            self.front.latch(row, &self.upper, &self.lower);
+            if self.booting && row == 1 {
+                self.startup.push((now, self.front.lines[0]));
+            }
+        }
+        self.upper.clear();
+        self.lower.clear();
+    }
+}
+
+impl Display {
+    pub fn latch(&mut self, row: u8, upper: &[u8], lower: &[u8]) {
+        let dst: &mut [u32] = match row {
+            1 => &mut self.lines[0],
+            2 => &mut self.lines[1],
+            4 => &mut self.info,
+            _ => return,
+        };
+        // Each driver shifts 320 bits per module, including unused outputs.
+        // Upper columns arrive right to left, lower columns left to right.
+        // Only the last chain length survives, including on the first SPI
+        // transfer where the Teensy sends a dummy byte before the row.
+        let n = dst.len() / 24 * 320;
+        let upper = &upper[upper.len() - n..];
+        let lower = &lower[lower.len() - n..];
+        let width = dst.len();
+        for (x, column) in dst.iter_mut().enumerate() {
+            let r = width - 1 - x;
+            let top = (r / 6) * 80 + 4 + (r % 6) * 12;
+            let gap = match x % 24 {
+                0..=3 => 36,
+                4..=13 => 41,
+                _ => 51,
+            };
+            let bottom = (x / 24) * 320 + gap + (x % 24) * 11;
+            *column = bits(&upper[top..top + 12]) | bits(&lower[bottom..bottom + 11]) << 12;
+        }
+    }
+}
+
+fn bits(wire: &[u8]) -> u32 {
+    wire.iter()
+        .rev()
+        .fold(0, |acc, &bit| acc * 2 + u32::from(bit))
+}
+
+#[derive(Clone)]
+struct Board {
+    memory: Box<[u8]>,
+    cycles: u64,
+    lcd: Lcd,
+    modem: Modem,
+    timer: Timer,
+    handling_timer: bool,
+    speech: SpeechPort,
+}
+
+impl Bus for Board {
+    fn read(&mut self, address: u16, _: MemoryAccess) -> u8 {
+        self.memory[address as usize]
+    }
+    fn write(&mut self, address: u16, value: u8, _: MemoryAccess) {
+        if address >= 0x8000 {
+            self.memory[address as usize] = value;
+        }
+    }
+    fn input(&mut self, port: u8) -> u8 {
+        match port {
+            0x10 => self.modem.read(self.cycles),
+            0x11 => self.modem.status(self.cycles),
+            0x20 => self.speech.read(self.cycles),
+            0x21 => self.speech.status(self.cycles),
+            0x40 => {
+                let status = self.timer.status(self.cycles);
+                self.handling_timer |= status != 0;
+                status
+            }
+            0x41 => 1, // DIP address 00, checksum enabled
+            0x43 => self.lcd.control,
+            _ => 0,
+        }
+    }
+    fn output(&mut self, port: u8, value: u8) {
+        match port {
+            0x10 => self.modem.write(value, self.cycles),
+            0x20 => self.speech.write(value, self.cycles, self.lcd.booting),
+            0x40 | 0x44 | 0x45 => self.timer.write(port, value, self.cycles),
+            0x42 => self.lcd.data(value, self.cycles),
+            0x43 => {
+                #[cfg(test)]
+                if self.lcd.booting
+                    && value & !self.lcd.control & 3 != 0
+                    && self.lcd.upper.is_empty()
+                    && self.lcd.lower.is_empty()
+                {
+                    self.lcd.transfers.push(self.cycles);
+                }
+                self.lcd.clock(value);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Inputs for Board {}
+impl Control for Board {}
+
+#[derive(Clone)]
+pub struct Machine {
+    cpu: I8085,
+    board: Board,
+    queued: VecDeque<Packet>,
+    transmitting: bool,
+    completed: u64,
+    target: f64,
+}
+
+impl Machine {
+    fn initial() -> &'static Self {
+        static BOOT: OnceLock<Machine> = OnceLock::new();
+        BOOT.get_or_init(|| Self::power_on(false))
+    }
+
+    pub fn boot() -> Self {
+        Self::initial().clone()
+    }
+
+    pub fn boot_duration() -> f64 {
+        Self::initial().board.cycles as f64 / CPU_HZ as f64
+    }
+
+    pub fn next_boot_change(seconds: f64) -> f64 {
+        Self::initial()
+            .board
+            .lcd
+            .startup
+            .iter()
+            .map(|(at, _)| *at as f64 / CPU_HZ as f64)
+            .find(|&at| at > seconds)
+            .unwrap_or_else(Self::boot_duration)
+    }
+
+    pub fn boot_frame(seconds: f64) -> Display {
+        let mut frame = Display::default();
+        let now = (seconds * CPU_HZ as f64).round() as u64;
+        if let Some((_, line)) = Self::initial()
+            .board
+            .lcd
+            .startup
+            .iter()
+            .rev()
+            .find(|(at, _)| *at <= now)
+        {
+            frame.lines[0] = *line;
+        }
+        frame
+    }
+
+    pub fn with_speech() -> Self {
+        Self::power_on(true)
+    }
+
+    fn power_on(speech: bool) -> Self {
+        let mut memory = vec![0; 65536].into_boxed_slice();
+        memory[..0x8000].copy_from_slice(PROGRAM);
+        memory[0xc000..0xe000].copy_from_slice(TEXT);
+        let mut board = Board {
+            memory,
+            cycles: 0,
+            lcd: Lcd {
+                booting: true,
+                ..Default::default()
+            },
+            modem: Modem::default(),
+            timer: Timer::default(),
+            handling_timer: false,
+            speech: SpeechPort::default(),
+        };
+        board.speech.connected = speech;
+        let mut cpu = I8085::default();
+        while cpu.registers().pc != MODEM_POLL {
+            board.cycles += cpu.step(&mut board).cycles;
+        }
+        board.lcd.booting = false;
+        board.handling_timer = false;
+        Self {
+            completed: board.cycles,
+            target: board.cycles as f64,
+            cpu,
+            board,
+            queued: VecDeque::new(),
+            transmitting: false,
+        }
+    }
+
+    pub fn transmit(&mut self, packet: Packet) {
+        self.queued.push_back(packet);
+    }
+
+    /// Very short playlist entries can expire before their transmission starts.
+    pub fn set_departure(&mut self, packet: Packet) {
+        self.queued.clear();
+        self.transmit(packet);
+    }
+
+    pub fn busy(&self) -> bool {
+        self.transmitting || !self.queued.is_empty()
+    }
+
+    fn step(&mut self) {
+        if self.cpu.registers().pc == MODEM_POLL
+            && !self.transmitting
+            && let Some(packet) = self.queued.pop_front()
+        {
+            self.board.modem.start(packet, self.board.cycles);
+            self.transmitting = true;
+        }
+        self.board.cycles += self.cpu.step(&mut self.board).cycles;
+        if self.cpu.registers().pc == MODEM_POLL {
+            self.board.handling_timer = false;
+            if self.transmitting && self.board.modem.finished() {
+                self.transmitting = false;
+                self.completed = self.board.cycles;
+            }
+        }
+    }
+
+    /// The editor needs the finished image, including for off-screen marquee tiles.
+    pub fn send(&mut self, packet: Packet) {
+        self.transmit(packet);
+        self.run_pending(u64::MAX);
+    }
+
+    /// When the playlist is paused, finish the transfer without starting the countdown.
+    pub fn advance_pending(&mut self, dt: f64) {
+        self.target += dt * CPU_HZ as f64;
+        self.run_pending(self.target.round() as u64);
+    }
+
+    fn run_pending(&mut self, end: u64) {
+        while self.busy() && self.board.cycles < end {
+            self.step();
+        }
+        if !self.busy() {
+            self.target = self.board.cycles as f64;
+        }
+    }
+
+    /// Sleep through empty polls, but show each latch during a transmission or redraw.
+    pub fn wake_after(&self) -> f64 {
+        if self.busy() || self.board.handling_timer {
+            return 0.;
+        }
+        let deadline = self.board.timer.deadline.unwrap();
+        deadline.saturating_sub(self.board.cycles) as f64 / CPU_HZ as f64
+    }
+
+    pub fn elapsed(&self) -> f64 {
+        (self.board.cycles - self.completed) as f64 / CPU_HZ as f64
+    }
+
+    pub fn advance(&mut self, dt: f64) -> Option<Phrase> {
+        // Keep sub-cycle fractions and charge the next frame for any instruction overrun.
+        self.target += dt * CPU_HZ as f64;
+        let end = self.target.round() as u64;
+        let mut last_poll = None;
+        while self.board.cycles < end {
+            if self.cpu.registers().pc == MODEM_POLL && !self.busy() {
+                let deadline = self.board.timer.deadline.unwrap();
+                let now = self.board.cycles;
+                // Run one empty poll to settle the registers. Subsequent polls repeat
+                // exactly until a byte arrives or the 8155 reaches terminal count.
+                if let Some((start, previous_deadline)) = last_poll
+                    && previous_deadline == deadline
+                {
+                    let period = now - start;
+                    let polls = end.min(deadline).saturating_sub(now) / period;
+                    self.board.cycles += polls * period;
+                    if self.board.cycles == end {
+                        break;
+                    }
+                }
+                last_poll = Some((self.board.cycles, deadline));
+            }
+            self.step();
+        }
+        self.board.speech.take_phrase(self.board.cycles)
+    }
+
+    pub fn display(&self) -> &Display {
+        &self.board.lcd.front
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Message {
+    pub number: u8,
+    pub text: [String; 2],
+}
+
+pub fn messages() -> Vec<Message> {
+    let end = u16::from_le_bytes([TEXT[4], TEXT[5]]) as usize - 0xc000;
+    let records = TEXT[17..end].split(|&b| b == 2).collect::<Vec<_>>();
+    records
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| Message {
+            number: (pair[0][2] - b'0') * 10 + pair[0][3] - b'0',
+            text: std::array::from_fn(|i| {
+                pair[i][4..]
+                    .iter()
+                    .map(|&b| match b {
+                        b'[' => 'Ä',
+                        b'\\' => 'Ö',
+                        b']' => 'Å',
+                        b'{' => 'ä',
+                        b'|' => 'ö',
+                        b'}' => 'å',
+                        _ => b as char,
+                    })
+                    .collect()
+            }),
+        })
+        .collect()
+}
+
+fn encode(c: char) -> u8 {
+    match c {
+        'Ä' => b'[',
+        'Ö' => b'\\',
+        'Å' => b']',
+        'ä' => b'{',
+        'ö' => b'|',
+        'å' => b'}',
+        '–' | '—' => b'-',
+        '‘' | '’' => b'\'',
+        '“' | '”' => b'"',
+        ' '..='~' => c as u8,
+        _ => b'?',
+    }
+}
+
+impl Machine {
+    #[cfg(test)]
+    /// E selects the Finnish and Swedish EEPROM records and a pair of auxiliary modules.
+    pub fn departure(&mut self, number: u8, minutes: u8, train: u8) -> Display {
+        self.send(Packet::departure(number, minutes, train, false));
+        self.display().clone()
+    }
+
+    pub fn text(&mut self, row: usize, text: &str, font: char, align: char) -> Line {
+        self.send(Packet::text(row, text, font, align));
+        self.display().lines[row]
+    }
+}
+
+#[derive(Clone)]
+pub struct Packet(Vec<u8>);
+
+impl Packet {
+    pub fn text(row: usize, text: &str, font: char, align: char) -> Self {
+        let mut body = format!("{}2000{font}{align}T", row + 1).into_bytes();
+        body.extend(text.chars().take(32).map(encode));
+        Self(body)
+    }
+
+    pub fn minutes(minutes: [Option<u8>; 2]) -> Self {
+        Self::panels(minutes.map(|value| match value {
+            Some(n) if n > 0 => format!("  0:{n:02}"),
+            _ => String::new(),
+        }))
+    }
+
+    pub fn panels([top, bottom]: [String; 2]) -> Self {
+        // The ROM uses a tab to advance to the second 24-column module.
+        Self(format!("32000nlT{top}\t{bottom}").into_bytes())
+    }
+
+    pub fn record(number: u8, row: usize, text: &str) -> Self {
+        let mut body = format!("{}B004{number:02}D", row + 1).into_bytes();
+        body.extend(text.chars().take(32).map(encode));
+        Self(body)
+    }
+
+    pub fn departure(number: u8, minutes: u8, train: u8, blink: bool) -> Self {
+        let symbol = u8::from(blink) * 10 + train;
+        Self(format!("0200400E{minutes:02}{symbol:02}{number:02}{number:02}0000").into_bytes())
+    }
+
+    pub fn parse(body: &str) -> Result<Self, String> {
+        let bytes = body.as_bytes();
+        let Some((header, payload)) = bytes.split_at_checked(8) else {
+            return Err("Missing controller packet header".into());
+        };
+        let face = matches!(header[1], b'1'..=b'3');
+        let valid = match header[7] {
+            b'T' => face && matches!(header[0], b'1'..=b'3') && payload.len() <= 32,
+            b'N' => face && matches!(header[0], b'0'..=b'3') && payload.is_empty(),
+            b'D' => {
+                matches!(header[0], b'1' | b'2')
+                    && &header[1..5] == b"B004"
+                    && header[5..7].iter().all(u8::is_ascii_digit)
+                    && payload.len() <= 32
+            }
+            b'E' => {
+                face && &header[2..5] == b"004"
+                    && payload.len() == 12
+                    && payload[..8].iter().all(u8::is_ascii_digit)
+                    && payload[2] <= b'1'
+                    && payload[3] <= b'6'
+            }
+            _ => false,
+        };
+        if !valid || !bytes.iter().all(|b| (32..=126).contains(b)) {
+            return Err("Expected a printable 7-bit T, E, N, or D packet for version 004".into());
+        }
+        Ok(Self(bytes.to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn idle_poll_cycles() {
+        let mut m = Machine::boot();
+        let now = m.board.cycles;
+        m.step();
+        while m.cpu.registers().pc != MODEM_POLL {
+            m.step();
+        }
+        assert_eq!(m.board.cycles - now, 220);
+    }
+
+    #[test]
+    fn boot_timing_matches_hardware() {
+        // First clock of each transfer, in microseconds on the Hacklab capture.
+        let captured = [
+            6_891_120, 7_072_736, 7_254_359, 7_361_368, 7_542_988, 7_724_610, 7_997_096,
+            13_030_405, 13_212_024, 13_393_646, 13_500_657, 13_682_272, 13_863_895, 14_075_228,
+            15_717_197, 17_363_667, 20_854_476, 21_036_084, 21_217_697, 21_324_686, 21_506_296,
+            21_687_907,
+        ];
+        let actual = &Machine::initial().board.lcd.transfers;
+        assert_eq!(actual.len(), captured.len());
+        for (i, &start) in actual.iter().enumerate() {
+            let time = (start - actual[0]) * 1_000_000 / CPU_HZ;
+            assert!(
+                time.abs_diff(captured[i] - captured[0]) < 3000,
+                "transfer {i}: {time} µs"
+            );
+        }
+    }
+
+    #[test]
+    fn boot_matches_logic_traces() {
+        let m = Machine::boot();
+        // Polynomial fingerprints of the 2208 data writes in 3-ulam-hog and print-spa{2,1,0}.
+        let actual: Vec<u64> = m
+            .board
+            .lcd
+            .startup
+            .iter()
+            .map(|(_, row)| row)
+            .filter(|row| **row != [0; 96])
+            .map(|row| {
+                let upper = row
+                    .iter()
+                    .rev()
+                    .flat_map(|x| (0..12).map(move |b| (x >> b) & 1));
+                let lower = row.iter().flat_map(|x| (12..23).map(move |b| (x >> b) & 1));
+                upper
+                    .chain(lower)
+                    .fold(0u64, |h, b| h.wrapping_mul(31) + u64::from(b))
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                0xcc440e20c3f005bc,
+                0xc5cc0e2f3ad63fa4,
+                0x7fca1d1f71004265,
+                0x3bb268f78dead023
+            ]
+        );
+    }
+
+    #[test]
+    fn messages_and_direct_text() {
+        let mut m = Machine::boot();
+        let bank = messages();
+        assert_eq!(bank.len(), 26);
+        for msg in bank {
+            let display = m.departure(msg.number, 2, 6);
+            for (i, text) in msg.text.iter().enumerate() {
+                let line = m.text(i, text, '0', 'l');
+                assert_ne!(line, [0; 96], "{text}");
+                if msg.number != 8 {
+                    assert_eq!(line, display.lines[i], "{text}");
+                }
+            }
+        }
+        let empty = m.departure(0, 0, 0);
+        assert_eq!(empty, Display::default());
+        let x = m.departure(11, 2, 6);
+        for t in 0..=6 {
+            let y = m.departure(11, 0, t);
+            assert_eq!(y.info[..24], [0; 24]);
+            assert_eq!(
+                y.info[24..].iter().map(|x| x.count_ones()).sum::<u32>(),
+                [0, 142, 142, 142, 230, 230, 318][t as usize]
+            );
+        }
+        assert!(x.info[24..].iter().all(|&x| x != 0));
+    }
+
+    #[test]
+    fn exercise_custom_inputs() {
+        let mut machine = Machine::boot();
+        for align in ['m', 'l', 'r', 'z'] {
+            for font in ['0', 'n', 's', 'b'] {
+                for txt in [
+                    "",
+                    " ",
+                    "ÅÄÖ åäö",
+                    "p",
+                    "WMWMWMWMWMWMWMWMWMWMWMWMWMWMWMWM",
+                    "Abc",
+                    "\"#¤%&/()=?",
+                    "`{|}~",
+                    "33333333333333333333333333333333",
+                    "Työmaa-alue.   Ei kulkua.   1234",
+                ] {
+                    let v = machine.text(0, txt, font, align);
+                    assert_eq!(v == [0; 96], txt.trim().is_empty(), "{align}{font} {txt}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tapiola_rows_latch_separately() {
+        let mut sign = Machine::boot();
+        let mut reference = Machine::boot();
+        let lines = ["  Tapiolaan", "  Till Hagalund"];
+        for (row, line) in lines.iter().enumerate() {
+            sign.transmit(Packet::record(50, row, line));
+        }
+        sign.advance(2.100);
+        assert!(sign.busy());
+        sign.advance(0.002);
+        assert!(!sign.busy());
+        sign.transmit(Packet::departure(50, 2, 4, false));
+        sign.advance(1.256);
+        assert_eq!(*sign.display(), Display::default());
+        sign.advance(0.001);
+        assert_eq!(
+            sign.display().lines[0],
+            reference.text(0, lines[0], '0', 'l')
+        );
+        sign.advance(0.414);
+        assert_eq!(sign.display().lines[1], [0; 96]);
+        sign.advance(0.002);
+        assert_eq!(
+            sign.display().lines[1],
+            reference.text(1, lines[1], '0', 'l')
+        );
+        sign.advance(0.206);
+        assert_eq!(sign.display().info, [0; 48]);
+        sign.advance(0.001);
+        assert_eq!(sign.display().info, reference.departure(0, 2, 4).info);
+        assert!(!sign.busy());
+    }
+
+    #[test]
+    fn timer_and_lcd_draw_time_both_affect_the_countdown() {
+        let mut sign = Machine::boot();
+        let mut reference = Machine::boot();
+        sign.send(Packet::departure(11, 2, 4, false));
+        let two = sign.display().info;
+        sign.advance(60.34);
+        assert_eq!(sign.display().info, two);
+        sign.advance(0.01);
+        let one = reference.departure(11, 1, 4).info;
+        assert_eq!(sign.display().info, one);
+        sign.advance(60.13);
+        assert_eq!(sign.display().info, one);
+        sign.advance(0.01);
+        assert_eq!(sign.display().info, reference.departure(11, 0, 4).info);
+    }
+
+    #[test]
+    fn empty_poll_skips_match_single_steps_across_frame_boundaries() {
+        let mut sign = Machine::boot();
+        sign.send(Packet::departure(20, 0, 4, true));
+        let mut reference = sign.clone();
+        let mut elapsed = 0.;
+        let start = sign.board.cycles;
+        for dt in [0.00001, 0.1, 1.2667, 0.18, 1.397, 0.41] {
+            elapsed += dt;
+            sign.advance(dt);
+            let end = start + (elapsed * CPU_HZ as f64).round() as u64;
+            while reference.board.cycles < end {
+                reference.step();
+            }
+            assert_eq!(sign.board.cycles, reference.board.cycles);
+            assert_eq!(sign.cpu, reference.cpu);
+            assert_eq!(sign.display(), reference.display());
+            assert_eq!(sign.board.timer.deadline, reference.board.timer.deadline);
+        }
+    }
+
+    #[test]
+    fn native_session() {
+        let mut link = Machine::with_speech();
+        let mut m = Machine::boot();
+        link.transmit(Packet::parse("0200400E02062323MM30").unwrap());
+        let voice = link.advance(3.);
+        assert_eq!(voice.unwrap().code, "MM");
+        assert_eq!(*link.display(), m.departure(23, 2, 6));
+        link.advance(60.01);
+        assert_eq!(*link.display(), m.departure(23, 1, 6));
+        link.advance(123.);
+        assert_eq!(*link.display(), m.departure(1, 0, 0));
+        link.transmit(Packet::parse("1B00450DHello").unwrap());
+        link.transmit(Packet::parse("0200400E000050000000").unwrap());
+        link.advance(4.);
+        assert_eq!(link.display().lines[0], m.text(0, "Hello", '0', 'l'));
+        link.transmit(Packet::parse("0200400N").unwrap());
+        link.advance(3.);
+        assert_eq!(*link.display(), Display::default());
+    }
+}

@@ -1,0 +1,490 @@
+//! Read the session bus off the UI thread. Only T and N packets reach the sign.
+use crate::machine::{Machine, Packet};
+use dbus::{
+    arg::{PropMap, prop_cast},
+    blocking::{Connection, stdintf::org_freedesktop_dbus::Properties},
+};
+use std::{
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Default)]
+struct Track {
+    status: String,
+    lines: [String; 2],
+    position: Option<f64>,
+    length: Option<f64>,
+    rate: f64,
+}
+
+fn seconds(properties: &PropMap, key: &str) -> Option<f64> {
+    let micros = *prop_cast::<i64>(properties, key)?;
+    (micros >= 0).then_some(micros as f64 / 1_000_000.)
+}
+
+impl Track {
+    fn read(player: &str, properties: &PropMap) -> Option<Self> {
+        let state = prop_cast::<String>(properties, "PlaybackStatus")?;
+        let rate = match state.as_str() {
+            "Playing" => prop_cast::<f64>(properties, "Rate").copied().unwrap_or(1.),
+            "Paused" => 0.,
+            _ => return None,
+        };
+        let metadata = prop_cast::<PropMap>(properties, "Metadata")?;
+        let title = prop_cast::<String>(metadata, "xesam:title")
+            .cloned()
+            .unwrap_or_default();
+        let artists = prop_cast::<Vec<String>>(metadata, "xesam:artist")
+            .map(|names| names.join(", "))
+            .unwrap_or_default();
+        Some(Self {
+            status: format!("{state} · {player}"),
+            lines: [title, artists],
+            position: seconds(properties, "Position"),
+            length: seconds(metadata, "mpris:length").filter(|&v| v > 0.),
+            rate,
+        })
+    }
+
+    fn times(&self, age: f64) -> [Option<u64>; 2] {
+        // Measured time from sending T to the auxiliary LCD latch at 600 baud.
+        let delay = if self.length.is_some() { 1.18 } else { 1.04 };
+        let position = self.position.map(|p| {
+            let at_latch = p + self.rate * (age + delay);
+            at_latch.min(self.length.unwrap_or(f64::INFINITY))
+        });
+        // Each panel fits up to 999:59.
+        [position, self.length].map(|time| time.filter(|&s| s < 60_000.).map(|s| s as u64))
+    }
+}
+
+fn current(bus: &Connection) -> Result<Track, dbus::Error> {
+    const PREFIX: &str = "org.mpris.MediaPlayer2.";
+    const TIMEOUT: Duration = Duration::from_millis(500);
+    let daemon = bus.with_proxy("org.freedesktop.DBus", "/org/freedesktop/DBus", TIMEOUT);
+    let (mut names,): (Vec<String>,) =
+        daemon.method_call("org.freedesktop.DBus", "ListNames", ())?;
+    names.retain(|name| name.starts_with(PREFIX));
+    names.sort_unstable();
+    let mut paused = None;
+    for name in names {
+        let player = bus.with_proxy(&name, "/org/mpris/MediaPlayer2", TIMEOUT);
+        let Ok(props) = player.get_all("org.mpris.MediaPlayer2.Player") else {
+            continue;
+        };
+        if let Some(track) = Track::read(&name[PREFIX.len()..], &props) {
+            if track.rate != 0. {
+                return Ok(track);
+            }
+            paused.get_or_insert(track);
+        }
+    }
+    Ok(paused.unwrap_or_else(|| Track {
+        status: "Waiting for an MPRIS player to start playback".into(),
+        ..Track::default()
+    }))
+}
+
+struct Sample {
+    track: Track,
+    at: Instant,
+}
+
+fn listen() -> Arc<Mutex<Option<Sample>>> {
+    let latest = Arc::new(Mutex::new(None));
+    let receiver = Arc::downgrade(&latest);
+    thread::spawn(move || {
+        let mut connection = Connection::new_session();
+        while let Some(slot) = receiver.upgrade() {
+            let result = match &connection {
+                Ok(bus) => current(bus).map_err(|e| e.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            let track = result.unwrap_or_else(|error| {
+                connection = Connection::new_session();
+                Track {
+                    status: format!("Cannot read the session bus · {error} · retrying"),
+                    ..Track::default()
+                }
+            });
+            *slot.lock().unwrap() = Some(Sample {
+                track,
+                at: Instant::now(),
+            });
+            drop(slot);
+            thread::sleep(Duration::from_millis(500));
+        }
+    });
+    latest
+}
+
+// Leave room for wide letters in the ROM's 96-column automatic font.
+const WIDTH: usize = 18;
+const STEP: usize = 3;
+const HOLD: f64 = 5.;
+const INTERVAL: f64 = 2.5;
+
+#[derive(Default)]
+struct Scroll {
+    text: Vec<char>,
+    start: usize,
+    wait: f64,
+}
+
+impl Scroll {
+    fn new(line: &str) -> Self {
+        Self {
+            text: line.trim().chars().collect(),
+            start: 0,
+            wait: HOLD,
+        }
+    }
+
+    fn visible(&self) -> &[char] {
+        &self.text[self.start..(self.start + WIDTH).min(self.text.len())]
+    }
+
+    fn step(&mut self) {
+        let end = self.text.len() - WIDTH;
+        self.start = if self.start == end {
+            0
+        } else {
+            (self.start + STEP).min(end)
+        };
+        self.wait = if self.start == 0 || self.start == end {
+            HOLD
+        } else {
+            INTERVAL
+        };
+    }
+}
+
+fn panel(seconds: Option<u64>) -> String {
+    match seconds {
+        Some(s) => format!("{:3}:{:02}", s / 60, s % 60),
+        None => String::new(),
+    }
+}
+
+pub struct Music {
+    pub link: Machine,
+    latest: Arc<Mutex<Option<Sample>>>,
+    sample: Sample,
+    rows: [Scroll; 2],
+    sent: [Vec<char>; 2],
+    last_was_scroll: bool,
+    times: [Option<u64>; 2],
+}
+
+impl Music {
+    pub fn new() -> Self {
+        Self::with_feed(listen())
+    }
+
+    fn with_feed(latest: Arc<Mutex<Option<Sample>>>) -> Self {
+        Self {
+            link: Machine::boot(),
+            latest,
+            sample: Sample {
+                track: Track {
+                    status: "Looking for MPRIS players…".into(),
+                    ..Track::default()
+                },
+                at: Instant::now(),
+            },
+            rows: Default::default(),
+            last_was_scroll: false,
+            sent: Default::default(),
+            times: [None; 2],
+        }
+    }
+
+    pub fn status(&self) -> &str {
+        &self.sample.track.status
+    }
+
+    pub fn poll(&mut self) {
+        let latest = self.latest.lock().unwrap().take();
+        if let Some(sample) = latest {
+            if sample.track.lines != self.sample.track.lines {
+                self.rows = sample.track.lines.each_ref().map(|line| Scroll::new(line));
+            }
+            self.sample = sample;
+        }
+    }
+
+    fn send_row(&mut self, row: usize) {
+        let visible = self.rows[row].visible();
+        let mut text = String::from(" ");
+        text.extend(visible);
+        // ROM centring can take over five seconds for a single row.
+        self.link.transmit(Packet::text(row, &text, '0', 'l'));
+        visible.clone_into(&mut self.sent[row]);
+    }
+
+    pub fn advance(&mut self, dt: f64) {
+        self.link.advance(dt);
+        for row in &mut self.rows {
+            row.wait -= dt;
+        }
+        self.poll();
+        if self.link.busy() {
+            return;
+        }
+
+        // A long gap can let the ROM recall Ruoholahti. Clear it before
+        // resending, including when a field is supposed to be empty.
+        let idle = self.link.elapsed();
+        let track = &self.sample.track;
+        let blank = track.lines.iter().all(String::is_empty)
+            && track.position.is_none()
+            && track.length.is_none();
+        let was_blank = self.sent.iter().all(Vec::is_empty) && self.times == [None; 2];
+        if idle >= 180. || (blank && (!was_blank || idle >= 120.)) {
+            self.link.transmit(Packet::parse("0200400N").unwrap());
+            self.sent = Default::default();
+            self.times = [None; 2];
+            return;
+        }
+
+        // New metadata takes priority over scrolling the previous track.
+        for row in 0..2 {
+            if self.rows[row].visible() != self.sent[row] || idle >= 120. {
+                self.rows[row].wait = HOLD;
+                self.send_row(row);
+                return;
+            }
+        }
+
+        // Move only when the modem is free. Give the time panel a turn
+        // between steps, and take the most overdue row first.
+        let times = track.times(self.sample.at.elapsed().as_secs_f64());
+        if (!self.last_was_scroll || times == self.times)
+            && let Some(row) = (0..2)
+                .filter(|&i| self.rows[i].text.len() > WIDTH && self.rows[i].wait <= 0.)
+                .min_by(|&a, &b| self.rows[a].wait.total_cmp(&self.rows[b].wait))
+        {
+            self.rows[row].step();
+            self.send_row(row);
+            self.last_was_scroll = true;
+        } else if self.times != times {
+            self.link.transmit(Packet::panels(times.map(panel)));
+            self.times = times;
+            self.last_was_scroll = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dbus::arg::{RefArg, Variant};
+
+    fn property(value: impl RefArg + 'static) -> Variant<Box<dyn RefArg>> {
+        Variant(Box::new(value))
+    }
+
+    #[test]
+    fn metadata_and_position_at_latch() {
+        let metadata = PropMap::from([
+            ("xesam:title".into(), property("Lähtö".to_owned())),
+            (
+                "xesam:artist".into(),
+                property(vec!["Åke".to_owned(), "Örjan".to_owned()]),
+            ),
+            ("mpris:length".into(), property(375_600_000_i64)),
+        ]);
+        let mut properties = PropMap::from([
+            ("PlaybackStatus".into(), property("Playing".to_owned())),
+            ("Metadata".into(), property(metadata)),
+            ("Position".into(), property(74_800_000_i64)),
+        ]);
+        let read = |props: &PropMap| Track::read("test", props).unwrap();
+        let track = read(&properties);
+        assert_eq!(track.lines, ["Lähtö", "Åke, Örjan"]);
+        assert_eq!(track.times(0.1), [Some(76), Some(375)]);
+        assert_eq!(track.times(400.), [Some(375), Some(375)]);
+        properties.insert("Rate".into(), property(2.0_f64));
+        assert_eq!(read(&properties).times(0.1), [Some(77), Some(375)]);
+        properties.insert("PlaybackStatus".into(), property("Paused".to_owned()));
+        assert_eq!(read(&properties).times(30.), [Some(74), Some(375)]);
+        properties.remove("Position");
+        assert_eq!(read(&properties).times(0.), [None, Some(375)]);
+        properties.insert("PlaybackStatus".into(), property("Stopped".to_owned()));
+        assert!(Track::read("test", &properties).is_none());
+    }
+
+    #[test]
+    fn short_rows_stay_put_and_long_rows_reach_the_last_character() {
+        let short = Scroll::new("  Lähtö  ");
+        assert_eq!(short.visible().iter().collect::<String>(), "Lähtö");
+        let mut row = Scroll::new("ÅBCDEFGHIJKLMNOPQRSTUVÖ");
+        for (text, wait) in [
+            ("ÅBCDEFGHIJKLMNOPQR", HOLD),
+            ("DEFGHIJKLMNOPQRSTU", INTERVAL),
+            ("FGHIJKLMNOPQRSTUVÖ", HOLD),
+            ("ÅBCDEFGHIJKLMNOPQR", HOLD),
+        ] {
+            assert_eq!(row.visible().iter().collect::<String>(), text);
+            assert_eq!(row.wait, wait);
+            row.step();
+        }
+    }
+
+    #[test]
+    fn scroll_updates_only_the_long_row_without_a_time_source() {
+        let latest = Arc::new(Mutex::new(Some(Sample {
+            track: Track {
+                lines: ["Signals from outer space".into(), "Artist".into()],
+                ..Track::default()
+            },
+            at: Instant::now(),
+        })));
+        let mut music = Music::with_feed(latest);
+        let mut rom = Machine::boot();
+        let first = rom.text(0, " Signals from outer", '0', 'l');
+        let second = rom.text(0, " nals from outer sp", '0', 'l');
+        let artist = rom.text(1, " Artist", '0', 'l');
+        music.advance(0.);
+        music.advance(2.);
+        music.advance(2.);
+        assert_eq!(music.link.display().lines, [first, artist]);
+        assert!(!music.link.busy());
+        music.advance(1.);
+        assert!(music.link.busy());
+        assert_eq!(music.link.display().lines, [first, artist]);
+        music.advance(2.);
+        assert_eq!(music.link.display().lines, [second, artist]);
+        assert_eq!(music.link.display().info, [0; 48]);
+        assert!(!music.link.busy());
+    }
+
+    #[test]
+    fn both_rows_scroll_without_starving_the_clock_or_skipping_a_step() {
+        let latest = Arc::new(Mutex::new(None));
+        let mut music = Music::with_feed(latest.clone());
+        let mut starts = [0; 2];
+        let mut changes = [0; 2];
+        let mut last_time = 0;
+        for tick in 0..=250 {
+            if tick % 5 == 0 {
+                *latest.lock().unwrap() = Some(Sample {
+                    track: Track {
+                        lines: [
+                            "The long and winding road to Helsinki".into(),
+                            "Åke Österman, The Midnight Orchestra".into(),
+                        ],
+                        position: Some(tick as f64 / 10.),
+                        length: Some(240.),
+                        ..Track::default()
+                    },
+                    at: Instant::now(),
+                });
+            }
+            music.advance(0.1);
+            for (row, scroll) in music.rows.iter().enumerate() {
+                if starts[row] != scroll.start {
+                    assert_eq!(scroll.start, starts[row] + STEP);
+                    starts[row] = scroll.start;
+                    changes[row] += 1;
+                }
+            }
+            if let Some(position) = music.times[0] {
+                assert!(position - last_time <= 4);
+                last_time = position;
+            }
+        }
+        assert!(changes.iter().all(|&count| count >= 3));
+        assert!(last_time >= 21);
+
+        *latest.lock().unwrap() = Some(Sample {
+            track: Track {
+                lines: ["New track".into(), "New artist".into()],
+                ..Track::default()
+            },
+            at: Instant::now(),
+        });
+        for _ in 0..4 {
+            music.advance(2.);
+        }
+        let mut rom = Machine::boot();
+        assert_eq!(
+            music.link.display().lines,
+            [
+                rom.text(0, " New track", '0', 'l'),
+                rom.text(1, " New artist", '0', 'l'),
+            ]
+        );
+        assert_eq!(music.link.display().info, [0; 48]);
+    }
+
+    #[test]
+    fn modem_latches_text_and_times_and_clears_on_stop() {
+        let latest = Arc::new(Mutex::new(None));
+        let mut music = Music::with_feed(latest.clone());
+        let update = |track| {
+            *latest.lock().unwrap() = Some(Sample {
+                track,
+                at: Instant::now(),
+            })
+        };
+        let paused = |position| Track {
+            lines: ["Lähtö".into(), "Åke, Örjan".into()],
+            position,
+            length: Some(754.),
+            ..Track::default()
+        };
+        let mut rom = Machine::boot();
+        let title = rom.text(0, " Lähtö", '0', 'l');
+        let artists = rom.text(1, " Åke, Örjan", '0', 'l');
+        let elapsed = rom.text(0, "  0:00", 'n', 'l');
+        let length = rom.text(0, " 12:34", 'n', 'l');
+        update(paused(Some(0.)));
+        music.advance(0.);
+        music.advance(0.5);
+        assert_eq!(*music.link.display(), crate::machine::Display::default());
+        music.advance(1.5);
+        assert_eq!(music.link.display().lines, [title, [0; 96]]);
+        music.advance(2.);
+        assert_eq!(music.link.display().lines, [title, artists]);
+        music.advance(1.17);
+        assert_eq!(music.link.display().info, [0; 48]);
+        music.advance(0.02);
+        assert_eq!(music.link.display().info[..24], elapsed[..24]);
+        assert_eq!(music.link.display().info[24..], length[..24]);
+
+        let frame = music.link.display().clone();
+        for _ in 0..200 {
+            music.advance(1.);
+            assert_eq!(music.link.display(), &frame);
+        }
+        music.advance(190.);
+        for _ in 0..4 {
+            music.advance(2.);
+        }
+        assert_eq!(music.link.display(), &frame);
+        update(paused(Some(90.)));
+        music.advance(0.);
+        update(paused(Some(120.)));
+        music.advance(0.5);
+        update(paused(Some(191.)));
+        music.advance(1.);
+        music.advance(1.5);
+        assert_eq!(
+            music.link.display().info[..24],
+            rom.text(0, "  3:11", 'n', 'l')[..24]
+        );
+        assert!(!music.link.busy());
+        update(paused(None));
+        music.advance(0.);
+        music.advance(2.);
+        assert_eq!(music.link.display().info[..24], [0; 24]);
+        assert_eq!(music.link.display().info[24..], length[..24]);
+        update(Track::default());
+        music.advance(0.);
+        music.advance(2.);
+        assert_eq!(*music.link.display(), crate::machine::Display::default());
+    }
+}

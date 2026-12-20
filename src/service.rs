@@ -1,0 +1,568 @@
+use crate::{
+    live::Live,
+    machine::{self, Display, Line, Machine, Message, Packet},
+    speech::Phrase,
+};
+use chrono::{Local, Timelike};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub enum Clock {
+    #[default]
+    System,
+    Manual {
+        seconds: f64,
+        speed: f64,
+    },
+}
+
+impl Clock {
+    pub fn seconds(self) -> f64 {
+        match self {
+            Self::System => Local::now().num_seconds_from_midnight() as f64,
+            Self::Manual { seconds, .. } => seconds,
+        }
+    }
+
+    pub fn advance(&mut self, dt: f64) {
+        if let Self::Manual { seconds, speed } = self {
+            *seconds = (*seconds + dt * *speed).rem_euclid(86400.);
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Custom {
+    pub lines: [String; 2],
+    pub font: char,
+    pub alignment: char,
+    pub scroll: bool,
+}
+
+impl Default for Custom {
+    fn default() -> Self {
+        Self {
+            lines: ["Daitaku Helios".into(), "WEIII!!".into()],
+            font: '0',
+            alignment: 'm',
+            scroll: false,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub enum Content {
+    Stored(usize),
+    Custom(Custom),
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Service {
+    pub content: Content,
+    pub minutes: u8,
+    pub seconds: u8,
+    pub train: u8,
+    pub show_time: bool,
+    pub blink: bool,
+}
+
+impl Default for Service {
+    fn default() -> Self {
+        Self {
+            content: Content::Stored(7),
+            minutes: 2,
+            seconds: 30,
+            train: 6,
+            show_time: true,
+            blink: true,
+        }
+    }
+}
+
+impl Service {
+    pub fn duration(&self) -> f64 {
+        (f64::from(self.minutes) * 60. + f64::from(self.seconds)).max(1.)
+    }
+    pub fn phrase(&self, bank: &[Message]) -> Option<Phrase> {
+        match self.content {
+            Content::Stored(i) => Phrase::for_message(bank[i].number),
+            Content::Custom(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Schedule {
+    pub list: Vec<Service>,
+    pub current: usize,
+    pub paused: bool,
+    pub speed: f64,
+    pub announce: bool,
+    pub lead: u8,
+}
+
+impl Default for Schedule {
+    fn default() -> Self {
+        Self {
+            list: vec![Service::default()],
+            current: 0,
+            paused: false,
+            speed: 1.,
+            announce: false,
+            lead: 25,
+        }
+    }
+}
+
+impl Schedule {
+    pub fn active(&self) -> &Service {
+        &self.list[self.current]
+    }
+    pub fn edit(&mut self) -> &mut Service {
+        &mut self.list[self.current]
+    }
+    pub fn step(&mut self, direction: isize) {
+        self.current =
+            (self.current as isize + direction).rem_euclid(self.list.len() as isize) as usize;
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+pub enum Mode {
+    #[default]
+    Service,
+    Artwork,
+    Direct,
+    Blank,
+    All,
+    Boot(f64),
+}
+
+pub enum Source {
+    Loop,
+    Hsl(Box<Live>),
+    #[cfg(target_os = "linux")]
+    Mpris(Box<crate::music::Music>),
+}
+
+impl Source {
+    pub fn is_loop(&self) -> bool {
+        matches!(self, Self::Loop)
+    }
+
+    pub fn is_hsl(&self) -> bool {
+        matches!(self, Self::Hsl(_))
+    }
+}
+
+pub struct Platform {
+    pub bank: Vec<Message>,
+    pub schedule: Schedule,
+    pub source: Source,
+    pub remaining: f64,
+    pub mode: Mode,
+    machine: Machine,
+    link: Option<Machine>,
+    custom_lines: Option<[Line; 2]>,
+    pub art: Display,
+    ticker: [Vec<u32>; 2],
+    motion: f64,
+    announced: bool,
+}
+
+impl Platform {
+    pub fn new(mut schedule: Schedule) -> Self {
+        let bank = machine::messages();
+        if schedule.list.is_empty()
+            || schedule.current >= schedule.list.len()
+            || schedule.list.iter().any(|s| {
+                matches!(s.content, Content::Stored(i) if i >= bank.len())
+                    || s.train > 6
+                    || s.minutes > 99
+                    || s.seconds > 59
+            })
+        {
+            schedule = Schedule::default();
+        }
+        let mut platform = Self {
+            bank,
+            remaining: schedule.active().duration(),
+            schedule,
+            source: Source::Loop,
+            machine: Machine::boot(),
+            link: None,
+            custom_lines: None,
+            art: Display::default(),
+            mode: Mode::Boot(0.),
+            ticker: Default::default(),
+            motion: 0.,
+            announced: false,
+        };
+        platform.prepare_lines();
+        platform.machine.transmit(platform.departure());
+        platform
+    }
+
+    pub fn restart(&mut self) {
+        self.source = Source::Loop;
+        self.mode = Mode::Service;
+        self.remaining = self.schedule.active().duration();
+        self.announced = false;
+        self.motion = 0.;
+        self.prepare_lines();
+        // Editing or selecting a preset explicitly skips startup and playback delay.
+        self.machine = Machine::boot();
+        self.machine.send(self.departure());
+    }
+
+    fn minutes(&self) -> u8 {
+        if self.schedule.active().show_time {
+            (self.remaining / 60.).floor() as u8
+        } else {
+            0
+        }
+    }
+
+    fn flashing(&self) -> bool {
+        let service = self.schedule.active();
+        service.blink && service.show_time && self.remaining < 60.
+    }
+
+    fn departure(&self) -> Packet {
+        let service = self.schedule.active();
+        let number = match service.content {
+            Content::Stored(i) => self.bank[i].number,
+            Content::Custom(_) => 0,
+        };
+        Packet::departure(number, self.minutes(), service.train, self.flashing())
+    }
+
+    // Only the editor's extra text modes need off-screen rendering.
+    fn prepare_lines(&mut self) {
+        let service = self.schedule.active();
+        self.custom_lines = None;
+        self.ticker = Default::default();
+        match &service.content {
+            Content::Stored(i) => {
+                let message = &self.bank[*i];
+                // Several revisions of 08 are present. E only finds the newest.
+                if message.number == 8 {
+                    let mut renderer = Machine::boot();
+                    self.custom_lines = Some(std::array::from_fn(|row| {
+                        renderer.text(row, &message.text[row], '0', 'l')
+                    }));
+                }
+            }
+            Content::Custom(message) => {
+                let mut renderer = Machine::boot();
+                let mut lines = [[0; 96]; 2];
+                for (row, line) in message.lines.iter().enumerate() {
+                    if message.scroll && !line.trim().is_empty() {
+                        let tape = &mut self.ticker[row];
+                        // The ROM lays out one line per command. Join short runs for the marquee.
+                        let chars = line.chars().collect::<Vec<_>>();
+                        for part in chars.chunks(14) {
+                            let text = part.iter().collect::<String>();
+                            let rendered = renderer.text(row, &text, message.font, 'l');
+                            let end = rendered.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1);
+                            tape.extend_from_slice(&rendered[..end]);
+                            tape.extend(std::iter::repeat_n(
+                                0,
+                                if text.ends_with(' ') { 4 } else { 1 },
+                            ));
+                        }
+                        tape.resize(tape.len().max(84) + 12, 0);
+                    } else {
+                        lines[row] = renderer.text(row, line, message.font, message.alignment);
+                    }
+                }
+                self.custom_lines = Some(lines);
+            }
+        }
+    }
+
+    pub fn packet(&mut self, packet: Packet) {
+        self.source = Source::Loop;
+        self.mode = Mode::Direct;
+        self.link
+            .get_or_insert_with(Machine::with_speech)
+            .transmit(packet);
+    }
+
+    pub fn next(&mut self, direction: isize) {
+        self.schedule.step(direction);
+        self.restart();
+    }
+
+    pub fn advance(&mut self, mut dt: f64) -> Option<Phrase> {
+        if let Mode::Boot(t) = self.mode {
+            let time = t + dt;
+            if time < Machine::boot_duration() {
+                self.mode = Mode::Boot(time);
+                match &mut self.source {
+                    Source::Hsl(live) => live.poll(),
+                    #[cfg(target_os = "linux")]
+                    Source::Mpris(music) => music.poll(),
+                    Source::Loop => {}
+                }
+                return None;
+            }
+            self.mode = Mode::Service;
+            dt = time - Machine::boot_duration();
+        }
+        match &mut self.source {
+            Source::Hsl(live) => {
+                live.advance(dt);
+                return None;
+            }
+            #[cfg(target_os = "linux")]
+            Source::Mpris(music) => {
+                music.advance(dt);
+                return None;
+            }
+            Source::Loop => {}
+        }
+        match self.mode {
+            Mode::Direct => return self.link.as_mut().unwrap().advance(dt),
+            Mode::Service => self.motion += dt,
+            _ => return None,
+        }
+        if self.schedule.paused {
+            if self.flashing() {
+                self.run_sign(dt);
+            } else {
+                self.machine.advance_pending(dt);
+            }
+            return None;
+        }
+
+        let mut elapsed = dt * self.schedule.speed;
+        let old_minutes = self.minutes();
+        let changed = elapsed >= self.remaining;
+        if changed {
+            self.machine.advance(self.remaining);
+            let period: f64 = self.schedule.list.iter().map(Service::duration).sum();
+            elapsed = (elapsed - self.remaining) % period;
+            self.schedule.step(1);
+            while elapsed >= self.schedule.active().duration() {
+                elapsed -= self.schedule.active().duration();
+                self.schedule.step(1);
+            }
+            self.remaining = self.schedule.active().duration();
+            self.announced = false;
+            self.motion = 0.;
+            self.prepare_lines();
+        }
+        self.remaining -= elapsed;
+        if changed || old_minutes != self.minutes() {
+            // Start the transmission at the simulated boundary, even across a slow frame.
+            let since_change = if self.schedule.active().show_time {
+                elapsed.min(60. - self.remaining % 60.)
+            } else {
+                elapsed
+            };
+            self.machine.advance(elapsed - since_change);
+            self.machine.set_departure(self.departure());
+            elapsed = since_change;
+        }
+        self.run_sign(elapsed);
+        if self.schedule.announce
+            && !self.announced
+            && self.remaining <= f64::from(self.schedule.lead)
+        {
+            self.announced = true;
+            return self.schedule.active().phrase(&self.bank);
+        }
+        None
+    }
+
+    fn run_sign(&mut self, dt: f64) {
+        self.machine.advance(dt);
+        if !self.machine.busy() && self.machine.elapsed() >= 120. {
+            self.machine.transmit(self.departure());
+        }
+    }
+
+    pub fn frame(&self) -> Display {
+        match self.mode {
+            Mode::Artwork => self.art.clone(),
+            Mode::Direct => self.link.as_ref().unwrap().display().clone(),
+            Mode::Blank => Display::default(),
+            Mode::All => Display {
+                lines: [[0x7fffff; 96]; 2],
+                info: [0x7fffff; 48],
+            },
+            Mode::Boot(t) => Machine::boot_frame(t),
+            Mode::Service => {
+                match &self.source {
+                    Source::Hsl(live) => return live.station.display(),
+                    #[cfg(target_os = "linux")]
+                    Source::Mpris(music) => return music.link.display().clone(),
+                    Source::Loop => {}
+                }
+                let mut result = self.machine.display().clone();
+                if let Some(lines) = self.custom_lines {
+                    result.lines = lines;
+                }
+                for (line, tape) in result.lines.iter_mut().zip(&self.ticker) {
+                    if !tape.is_empty() {
+                        let offset = (self.motion * 12.) as usize;
+                        for (i, column) in line.iter_mut().enumerate() {
+                            *column = tape[(offset + i) % tape.len()];
+                        }
+                    }
+                }
+                result
+            }
+        }
+    }
+
+    pub fn wake_after(&self) -> f64 {
+        match self.mode {
+            Mode::Boot(t) => Machine::next_boot_change(t) - t,
+            Mode::Direct => self.link.as_ref().unwrap().wake_after(),
+            Mode::Service => {
+                match &self.source {
+                    Source::Hsl(live) => return live.station.wake_after(),
+                    #[cfg(target_os = "linux")]
+                    Source::Mpris(music) => return music.link.wake_after(),
+                    Source::Loop => {}
+                }
+                if self.schedule.paused && !self.flashing() && !self.machine.busy() {
+                    f64::INFINITY
+                } else {
+                    self.machine.wake_after() / self.schedule.speed
+                }
+            }
+            _ => f64::INFINITY,
+        }
+    }
+
+    pub fn moving(&self) -> bool {
+        self.mode == Mode::Service
+            && self.source.is_loop()
+            && self.ticker.iter().any(|t| !t.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_shows_the_rom_checks_before_starting_service() {
+        let mut p = Platform::new(Schedule::default());
+        let mut last = 0.;
+        let mut screens = Vec::new();
+        for (t, blank) in [
+            (1.289, true),
+            (1.291, false),
+            (6.323, false),
+            (6.325, true),
+            (7.367, true),
+            (7.369, false),
+            (9.014, false),
+            (10.658, false),
+            (14.146, false),
+            (14.148, true),
+            (14.905, true),
+        ] {
+            assert_eq!(p.advance(t - last), None);
+            assert_eq!(p.frame() == Display::default(), blank, "{t}");
+            if !blank && !screens.contains(&p.frame().lines[0]) {
+                screens.push(p.frame().lines[0]);
+            }
+            last = t;
+            assert_eq!(p.remaining, 150.);
+        }
+        assert_eq!(screens.len(), 4);
+        p.advance(Machine::boot_duration() + 1. - last);
+        assert!(p.mode == Mode::Service);
+        assert_eq!(p.remaining, 149.);
+        assert_eq!(p.frame(), Display::default());
+        p.advance(1.);
+        assert_eq!(p.frame(), Machine::boot().departure(11, 2, 6));
+    }
+
+    #[test]
+    fn countdown_blink_and_voice() {
+        let mut p = Platform::new(Schedule {
+            announce: true,
+            ..Default::default()
+        });
+        p.advance(Machine::boot_duration() + 2.);
+        let two = p.frame();
+        p.advance(29.);
+        assert_eq!(p.frame(), two); // Minute correction still on the wire.
+        p.advance(1.);
+        assert_ne!(p.frame().info[..24], two.info[..24]);
+        p.advance(60.);
+        assert_eq!(p.frame().info[..24], [0; 24]);
+        assert_eq!(p.frame().info[24..], two.info[24..]);
+        p.advance(1.6);
+        assert_eq!(p.frame().info, [0; 48]);
+        p.advance(1.4);
+        assert_eq!(p.frame().info[24..], two.info[24..]);
+        assert_eq!(p.advance(30.).unwrap().code, "RL");
+        assert_eq!(p.advance(1.), None);
+        p.advance(26.);
+        assert_eq!(p.frame(), two);
+    }
+
+    #[test]
+    fn manual_time_and_pause() {
+        let mut clock = Clock::Manual {
+            seconds: 86390.,
+            speed: 2.,
+        };
+        clock.advance(10.);
+        assert_eq!(clock.seconds(), 10.);
+        let mut p = Platform::new(Schedule {
+            paused: true,
+            ..Default::default()
+        });
+        p.advance(9999.);
+        assert_eq!(p.remaining, 150.);
+        assert_eq!(p.frame(), Machine::boot().departure(11, 2, 6));
+    }
+
+    #[test]
+    fn playlist_preserves_overrun_and_repeats() {
+        let mut p = Platform::new(Schedule::default());
+        p.advance(Machine::boot_duration() + 2.);
+        let original = p.frame();
+        p.schedule.list.push(Service {
+            content: Content::Stored(22),
+            minutes: 1,
+            seconds: 0,
+            train: 5,
+            ..Default::default()
+        });
+        p.advance(148. + 12.5);
+        assert_eq!(p.schedule.current, 1);
+        assert_eq!(p.remaining, 47.5);
+        assert_ne!(p.frame().lines, original.lines);
+        assert_eq!(p.frame().info[..24], [0; 24]);
+        p.advance(47.5 + 210. * 12. + 2.);
+        assert_eq!(p.frame(), original);
+    }
+
+    #[test]
+    fn long_scroll_fills_both_rows() {
+        let mut p = Platform::new(Schedule::default());
+        p.schedule.edit().content = Content::Custom(Custom {
+            scroll: true,
+            lines: ["Tervetuloa ".repeat(5), "Välkommen ".repeat(5)],
+            ..Default::default()
+        });
+        p.restart();
+        let first = p.frame();
+        p.advance(1.);
+        for (start, end) in first.lines.iter().zip(p.frame().lines.iter()) {
+            assert_ne!(start, end);
+            assert_eq!(start[12..], end[..84]);
+        }
+    }
+}

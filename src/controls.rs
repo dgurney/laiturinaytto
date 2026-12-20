@@ -1,0 +1,871 @@
+use crate::{
+    App, Command, demo,
+    face::Layout,
+    fullscreen,
+    live::Layout as LiveLayout,
+    service::{Clock, Content, Custom, Mode, Source},
+    speech::PHRASES,
+    toggle_fullscreen,
+};
+use chrono::{DateTime, Utc};
+use chrono_tz::Europe::Helsinki;
+use eframe::egui::{
+    self, Align2, Button, Color32, ComboBox, DragValue, RichText, Slider, Stroke, Ui,
+    ViewportCommand, vec2,
+};
+
+const ORANGE: Color32 = Color32::from_rgb(255, 132, 67);
+const LIGHT: Color32 = Color32::from_rgb(245, 242, 231);
+const MUTED: Color32 = Color32::from_rgb(180, 184, 184);
+const DARK: Color32 = Color32::from_rgb(23, 24, 24);
+const TRAINS: [&str; 7] = [
+    "No symbol",
+    "2 cars · left",
+    "2 cars · middle",
+    "2 cars · right",
+    "4 cars · left",
+    "4 cars · right",
+    "6 cars",
+];
+const FONTS: [(char, &str); 4] = [
+    ('0', "Automatic"),
+    ('n', "Normal"),
+    ('s', "Spaced"),
+    ('b', "Capitals"),
+];
+const ALIGN: [(char, &str); 4] = [
+    ('l', "Left"),
+    ('m', "Centre"),
+    ('r', "Right"),
+    ('z', "ROM Z"),
+];
+
+#[derive(PartialEq, Copy, Clone)]
+pub enum Tab {
+    Departures,
+    Text,
+    Clock,
+    Audio,
+    Pixels,
+    View,
+    Demo,
+}
+
+pub fn style(ctx: &egui::Context) {
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
+    ctx.style_mut(|s| {
+        s.spacing.item_spacing = vec2(8., 6.);
+        s.spacing.button_padding = vec2(10., 5.);
+        s.spacing.interact_size.y = 26.;
+        s.visuals = egui::Visuals::dark();
+        s.visuals.override_text_color = Some(LIGHT);
+        s.visuals.widgets.inactive.weak_bg_fill = Color32::from_gray(52);
+        s.visuals.widgets.hovered.weak_bg_fill = Color32::from_gray(75);
+        s.visuals.selection.bg_fill = Color32::from_rgb(136, 61, 26);
+        s.visuals.selection.stroke = Stroke::new(1.5_f32, ORANGE);
+        s.visuals.window_fill = DARK;
+        s.visuals.extreme_bg_color = Color32::from_gray(13);
+        s.visuals.slider_trailing_fill = true;
+    });
+}
+
+fn label(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).color(MUTED));
+}
+
+fn demo_title(ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("next train takes no passengers")
+                .strong()
+                .color(ORANGE),
+        );
+        label(
+            ui,
+            "sooda   ·   Assembly 2013   ·   Real Wild   ·   Teensy++ 2.0",
+        );
+    });
+}
+
+fn action(ui: &mut Ui, text: &str) -> bool {
+    ui.add(Button::new(RichText::new(text).color(DARK).strong()).fill(ORANGE))
+        .clicked()
+}
+
+fn choice<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    id: &str,
+    current: &mut T,
+    choices: &[(T, &str)],
+    width: f32,
+) {
+    let title = choices.iter().find(|(k, _)| k == current).unwrap().1;
+    ComboBox::from_id_salt(id)
+        .width(width)
+        .selected_text(title)
+        .show_ui(ui, |ui| {
+            for &(k, name) in choices {
+                ui.selectable_value(current, k, name);
+            }
+        });
+}
+
+fn numeric(ui: &mut Ui, value: &mut u8, max: u8) -> bool {
+    ui.add(
+        DragValue::new(value)
+            .range(0..=max)
+            .speed(0.15)
+            .custom_formatter(|n, _| format!("{n:02.0}")),
+    )
+    .changed()
+}
+
+impl App {
+    pub fn overlay(&mut self, ctx: &egui::Context) {
+        let area = ctx.content_rect();
+        let width = (area.width() - 48.).min(908.);
+        let align = if self.demo.is_some()
+            || (self.tab == Tab::Clock && self.appearance.layout == Layout::Right)
+        {
+            Align2::LEFT_BOTTOM
+        } else {
+            Align2::RIGHT_BOTTOM
+        };
+        let offset = if align == Align2::LEFT_BOTTOM {
+            12.
+        } else {
+            -12.
+        };
+        egui::Area::new("desk".into())
+            .order(egui::Order::Middle)
+            .movable(false)
+            .anchor(align, vec2(offset, -10.))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(23, 24, 25, 250))
+                    .stroke(Stroke::new(1_f32, Color32::from_gray(80)))
+                    .inner_margin(12)
+                    .corner_radius(10)
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        if self.demo.is_some() {
+                            self.demo_controls(ui);
+                            return;
+                        }
+                        ui.horizontal(|ui| {
+                            for (tab, name) in [
+                                (Tab::Departures, "Departures"),
+                                (Tab::Text, "Custom text"),
+                                (Tab::Clock, "Clock"),
+                                (Tab::Audio, "Announcements"),
+                                (Tab::Pixels, "Pixels"),
+                                (Tab::View, "Display"),
+                                (Tab::Demo, "Demo"),
+                            ] {
+                                let active = self.tab == tab;
+                                let text = RichText::new(name).strong().color(if active {
+                                    ORANGE
+                                } else {
+                                    LIGHT
+                                });
+                                if ui
+                                    .add(Button::new(text).fill(if active {
+                                        Color32::from_gray(52)
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    }))
+                                    .clicked()
+                                {
+                                    self.tab = tab;
+                                }
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .button("Done")
+                                        .on_hover_text("Hide controls   Esc")
+                                        .clicked()
+                                    {
+                                        self.controls = false;
+                                    }
+                                    if let Some(a) = &self.audio {
+                                        label(ui, &format!("Playing  {}", a.phrase.code));
+                                    }
+                                    if self.platform.mode != Mode::Service
+                                        && ui.button("Return to service").clicked()
+                                    {
+                                        self.platform.mode = Mode::Service;
+                                    }
+                                },
+                            );
+                        });
+                        ui.separator();
+                        match self.tab {
+                            Tab::Departures => self.departures(ui),
+                            Tab::Text => self.text(ui),
+                            Tab::Clock => self.clock(ui),
+                            Tab::Audio => self.audio(ui),
+                            Tab::Pixels => self.pixels(ui),
+                            Tab::View => self.view(ui),
+                            Tab::Demo => {
+                                demo_title(ui);
+                                ui.horizontal(|ui| {
+                                    if self.demo_path.is_some() && action(ui, "Play demo") {
+                                        self.execute(ui.ctx(), Command::Demo(None));
+                                        self.controls = self.demo.is_none();
+                                    }
+                                    ui.hyperlink_to("Get the demo on Pouët", "https://www.pouet.net/prod.php?which=61659");
+                                    label(ui, "Drop the release ZIP, demo.hex, or BIN file onto the sign to play.");
+                                });
+                                if !self.demo_error.is_empty() {
+                                    ui.colored_label(ORANGE, &self.demo_error);
+                                }
+                            }
+                        }
+                    });
+            });
+    }
+
+    fn demo_controls(&mut self, ui: &mut Ui) {
+        let player = self.demo.as_ref().unwrap();
+        ui.horizontal(|ui| {
+            demo_title(ui);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button("Done")
+                    .on_hover_text("Hide controls   Esc")
+                    .clicked()
+                {
+                    self.controls = false;
+                }
+                if player.display().is_none() {
+                    label(ui, "Preparing frames…");
+                } else if player.audio.is_err() {
+                    label(ui, "No audio output");
+                }
+            });
+        });
+        ui.separator();
+        let stop = ui
+            .horizontal(|ui| {
+                if action(ui, if player.paused() { "Resume" } else { "Pause" }) {
+                    player.pause(!player.paused());
+                }
+                if ui.button("Restart").clicked() {
+                    player.restart();
+                }
+                let mut seconds = player.seconds();
+                let time = |s: usize| format!("{}:{:02}", s / 60, s % 60);
+                ui.monospace(time(seconds as usize));
+                ui.scope(|ui| {
+                    ui.spacing_mut().slider_width = 300.;
+                    if ui
+                        .add(
+                            Slider::new(&mut seconds, 0.0..=demo::DURATION as f64)
+                                .show_value(false)
+                                .smart_aim(false),
+                        )
+                        .changed()
+                    {
+                        player.seek(seconds);
+                    }
+                });
+                ui.monospace(time(demo::DURATION));
+                ui.separator();
+                if let Ok(audio) = &player.audio {
+                    label(ui, "Volume");
+                    if ui
+                        .add(Slider::new(&mut self.volume, 0.0..=1.0).show_value(false))
+                        .changed()
+                        && let Err(error) = audio.set_master_volume(self.volume)
+                    {
+                        eprintln!("Could not set demo volume ({error:?})");
+                    }
+                }
+                ui.button("Stop demo").clicked()
+            })
+            .inner;
+        if stop {
+            self.demo = None;
+            self.controls = false;
+        }
+    }
+
+    fn departures(&mut self, ui: &mut Ui) {
+        let manual = self.platform.source.is_loop();
+        let live = self.platform.source.is_hsl();
+        ui.horizontal(|ui| {
+            if ui.selectable_label(manual, "Departure loop").clicked() && !manual {
+                self.execute(ui.ctx(), Command::Loop);
+            }
+            if ui.selectable_label(live, "HSL · Kontula").on_hover_text(
+                "Westbound from platform 2. Downloads HSL’s timetable on first use (about 88 MB)."
+            ).clicked() && !live {
+                self.execute(ui.ctx(), Command::Live(LiveLayout::Bilingual));
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let music = matches!(self.platform.source, Source::Mpris(_));
+                if ui
+                    .selectable_label(music, "Now playing")
+                    .on_hover_text("Follow the active MPRIS player on this desktop.")
+                    .clicked()
+                    && !music
+                {
+                    self.execute(ui.ctx(), Command::Mpris);
+                }
+            }
+            if self.platform.source.is_hsl() {
+                ui.separator();
+                label(ui, "Westbound   ·   Platform 2   ·   Helsinki time");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.hyperlink_to("© HSL · CC BY 4.0", "https://www.hsl.fi/en/opendata");
+                });
+            }
+        });
+        #[cfg(target_os = "linux")]
+        if let Source::Mpris(music) = &self.platform.source {
+            label(ui, music.status());
+            label(
+                ui,
+                "The minutes panel shows elapsed time above track length when available.",
+            );
+            return;
+        }
+        if let Source::Hsl(live) = &mut self.platform.source {
+            let mut layout = live.station.layout();
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut layout, LiveLayout::Bilingual, "Bilingual");
+                ui.selectable_value(&mut layout, LiveLayout::TwoDepartures, "Two departures");
+                ui.separator();
+                label(ui, "Four-car train");
+                ui.selectable_value(&mut live.station.right, false, "Left");
+                ui.selectable_value(&mut live.station.right, true, "Right");
+                label(ui, "Flashes during the last minute.");
+            });
+            live.station.set_layout(layout);
+            let count = if layout == LiveLayout::TwoDepartures {
+                2
+            } else {
+                1
+            };
+            if live.feed.trains.is_empty() {
+                label(ui, live.feed.empty_status());
+            }
+            let now = Utc::now().timestamp();
+            for train in live.feed.trains.iter().take(count) {
+                ui.horizontal(|ui| {
+                    let arrival = DateTime::from_timestamp(train.arrival, 0)
+                        .unwrap()
+                        .with_timezone(&Helsinki);
+                    ui.label(
+                        RichText::new(arrival.format("%H:%M:%S").to_string())
+                            .monospace()
+                            .color(ORANGE),
+                    );
+                    ui.strong(&train.destination);
+                    let seconds = train.arrival - now;
+                    if seconds >= 3600 {
+                        label(
+                            ui,
+                            &format!("in {} h {} min", seconds / 3600, seconds / 60 % 60),
+                        );
+                    } else if seconds > 0 {
+                        label(
+                            ui,
+                            &format!("in {} min {:02} s", seconds / 60, seconds % 60),
+                        );
+                    } else {
+                        label(ui, "Due");
+                    }
+                    ui.separator();
+                    label(
+                        ui,
+                        if train.realtime {
+                            "Live prediction"
+                        } else {
+                            "Timetable"
+                        },
+                    );
+                });
+            }
+            if let Some((source, error)) = live.feed.error() {
+                ui.colored_label(ORANGE, format!("{source} unavailable · retrying"))
+                    .on_hover_text(error);
+            }
+            return;
+        }
+        let p = &mut self.platform;
+        let s = &mut p.schedule;
+        let previous = s.active().clone();
+        let mut restart = false;
+        let mut announce = None;
+        ui.horizontal(|ui| {
+            let title = |i: usize| {
+                let msg = &p.bank[i];
+                format!("{:02}   {}", msg.number, msg.text[0].trim())
+            };
+            let current = match &s.active().content {
+                Content::Stored(i) => title(*i),
+                Content::Custom(_) => "Custom text".into(),
+            };
+            ComboBox::from_id_salt("message")
+                .width(231.)
+                .height(148.)
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    for (i, msg) in p.bank.iter().enumerate() {
+                        if ui
+                            .selectable_label(s.active().content == Content::Stored(i), title(i))
+                            .on_hover_text(msg.text[1].trim())
+                            .clicked()
+                        {
+                            let service = s.edit();
+                            service.content = Content::Stored(i);
+                            let notice = (3..=8).contains(&msg.number);
+                            service.show_time = !notice;
+                            if notice {
+                                service.train = 0;
+                            } else if service.train == 0 {
+                                service.train = 6;
+                            }
+                            restart = true;
+                        }
+                    }
+                });
+            label(ui, "Duration");
+            numeric(ui, &mut s.edit().minutes, 99);
+            ui.label(":");
+            numeric(ui, &mut s.edit().seconds, 59);
+            let service = s.edit();
+            ComboBox::from_id_salt("cars")
+                .width(142.)
+                .selected_text(TRAINS[service.train as usize])
+                .show_ui(ui, |ui| {
+                    for (i, &item) in TRAINS.iter().enumerate() {
+                        ui.selectable_value(&mut service.train, i as u8, item);
+                    }
+                });
+            ui.checkbox(&mut service.show_time, "Minutes");
+            ui.checkbox(&mut service.blink, "Blink on arrival")
+                .on_hover_text("Flash the train symbol during the last minute");
+        });
+        ui.horizontal(|ui| {
+            let seconds = p.remaining.ceil() as u32;
+            ui.label(
+                RichText::new(format!("{:02}:{:02}", seconds / 60, seconds % 60))
+                    .monospace()
+                    .color(ORANGE),
+            );
+            if ui
+                .button(if s.paused { "Run" } else { "Pause" })
+                .on_hover_text("Pause the countdown   Space")
+                .clicked()
+            {
+                s.paused = !s.paused;
+            }
+            if ui.button("Restart").clicked() {
+                restart = true;
+            }
+            choice(
+                ui,
+                "rate",
+                &mut s.speed,
+                &[(1., "1×"), (5., "5×"), (15., "15×"), (60., "60×")],
+                62.,
+            );
+            ui.separator();
+            label(ui, &format!("Loop   {} / {}", s.current + 1, s.list.len()));
+            if ui.button("Previous").clicked() {
+                s.step(-1);
+                restart = true;
+            }
+            if ui
+                .button("Next")
+                .on_hover_text("Next departure   N")
+                .clicked()
+            {
+                s.step(1);
+                restart = true;
+            }
+            if ui
+                .button("+ Add")
+                .on_hover_text("Copy this departure, then choose its destination")
+                .clicked()
+            {
+                s.list.insert(s.current + 1, s.active().clone());
+                s.current += 1;
+                restart = true;
+            }
+            if ui
+                .add_enabled(s.list.len() > 1, Button::new("Remove"))
+                .clicked()
+            {
+                s.list.remove(s.current);
+                s.current = s.current.min(s.list.len() - 1);
+                restart = true;
+            }
+            if let Some(phrase) = s.active().phrase(&p.bank)
+                && ui
+                    .button("Announce")
+                    .on_hover_text("Play this announcement   A")
+                    .clicked()
+            {
+                announce = Some(phrase);
+            }
+        });
+        if let Some(phrase) = announce {
+            self.play(phrase);
+        }
+        if restart || previous != *self.platform.schedule.active() {
+            if self.platform.schedule.active().duration() == 1. {
+                self.platform.schedule.edit().seconds = 1;
+            }
+            self.platform.restart();
+        }
+    }
+
+    fn text(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            for (i, name) in ["Top", "Bottom"].iter().enumerate() {
+                label(ui, name);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.draft.lines[i])
+                        .desired_width(305.)
+                        .char_limit(512)
+                        .margin(6),
+                );
+            }
+            if ui.button("Swap").clicked() {
+                self.draft.lines.swap(0, 1);
+            }
+        });
+        ui.horizontal(|ui| {
+            choice(ui, "font", &mut self.draft.font, &FONTS, 116.);
+            ui.add_enabled_ui(!self.draft.scroll, |ui| {
+                choice(ui, "align", &mut self.draft.alignment, &ALIGN, 94.)
+            });
+            ui.checkbox(&mut self.draft.scroll, "Scroll");
+            if ui.button("Copy current").clicked() {
+                self.draft = match &self.platform.schedule.active().content {
+                    Content::Stored(i) => Custom {
+                        lines: self.platform.bank[*i]
+                            .text
+                            .clone()
+                            .map(|t| t.trim().to_owned()),
+                        ..Default::default()
+                    },
+                    Content::Custom(text) => text.clone(),
+                };
+            }
+            let long = self
+                .draft
+                .lines
+                .iter()
+                .any(|line| line.chars().count() > 32);
+            if long && !self.draft.scroll {
+                label(ui, "Enable scrolling for more than 32 characters.");
+            } else {
+                if action(ui, "Send to display") {
+                    self.platform.schedule.edit().content = Content::Custom(self.draft.clone());
+                    self.platform.restart();
+                    self.controls = false;
+                }
+                label(
+                    ui,
+                    if self.draft.scroll {
+                        "12 columns / second"
+                    } else {
+                        "96 columns per row"
+                    },
+                );
+            }
+        });
+    }
+
+    fn clock(&mut self, ui: &mut Ui) {
+        let now = self.clock_seconds();
+        let mut h = (now / 3600) as u8;
+        let mut m = (now / 60 % 60) as u8;
+        let mut rate = match self.clock {
+            Clock::Manual { speed, .. } => speed,
+            _ => 0.,
+        };
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(
+                    self.clock == Clock::System,
+                    if self.platform.source.is_hsl() {
+                        "Helsinki time"
+                    } else {
+                        "System time"
+                    },
+                )
+                .clicked()
+            {
+                self.clock = Clock::System;
+            }
+            if ui
+                .selectable_label(self.clock != Clock::System, "Manual")
+                .clicked()
+            {
+                self.clock = Clock::Manual {
+                    seconds: now as f64,
+                    speed: rate,
+                };
+            }
+            ui.separator();
+            let hour_changed = numeric(ui, &mut h, 23);
+            ui.label(":");
+            let minute_changed = numeric(ui, &mut m, 59);
+            if hour_changed || minute_changed {
+                self.clock = Clock::Manual {
+                    seconds: f64::from(h) * 3600. + f64::from(m) * 60.,
+                    speed: rate,
+                };
+            }
+            for (name, delta) in [
+                ("−1 h", -3600.),
+                ("−1 min", -60.),
+                ("+1 min", 60.),
+                ("+1 h", 3600.),
+            ] {
+                if ui.button(name).clicked() {
+                    self.clock = Clock::Manual {
+                        seconds: (now as f64 + delta).rem_euclid(86400.),
+                        speed: rate,
+                    };
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            label(ui, "Dial speed");
+            for (value, name) in [
+                (0., "Stopped"),
+                (1., "1×"),
+                (10., "10×"),
+                (60., "60×"),
+                (600., "600×"),
+            ] {
+                if ui
+                    .selectable_label(self.clock != Clock::System && rate == value, name)
+                    .clicked()
+                {
+                    rate = value;
+                    self.clock = Clock::Manual {
+                        seconds: now as f64,
+                        speed: rate,
+                    };
+                }
+            }
+            label(
+                ui,
+                "The hands advance once a minute, independently of departures.",
+            );
+        });
+    }
+
+    fn audio(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            for phrase in PHRASES {
+                if ui
+                    .button(phrase.name)
+                    .on_hover_text(format!("{}.", phrase.code))
+                    .clicked()
+                {
+                    self.play(phrase);
+                }
+            }
+            if ui
+                .add_enabled(self.audio.is_some(), Button::new("Stop"))
+                .clicked()
+            {
+                self.audio = None;
+            }
+        });
+        ui.horizontal(|ui| {
+            label(ui, "Volume");
+            if ui
+                .add(Slider::new(&mut self.volume, 0.0..=1.0).show_value(false))
+                .changed()
+                && let Some(audio) = &self.audio
+                && let Err(e) = audio.set_volume(self.volume)
+            {
+                self.audio_error = e.to_string();
+            }
+            if !self.platform.source.is_loop() {
+                label(
+                    ui,
+                    "Automatic announcements are available in the departure loop.",
+                );
+                return;
+            }
+            let s = &mut self.platform.schedule;
+            ui.checkbox(&mut s.announce, "Auto announce");
+            ui.add(DragValue::new(&mut s.lead).range(1..=99));
+            label(ui, "seconds before arrival");
+            if !self.audio_error.is_empty() {
+                ui.colored_label(ORANGE, &self.audio_error);
+            } else if s.active().phrase(&self.platform.bank).is_none() {
+                label(ui, "No recording for this message");
+            } else {
+                label(ui, crate::speech::version());
+            }
+        });
+    }
+
+    fn pixels(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            if action(ui, "Draw on sign") {
+                if self.platform.mode != Mode::Artwork {
+                    self.platform.art = self.platform.frame();
+                }
+                self.platform.mode = Mode::Artwork;
+                self.controls = false;
+                self.drawing = true;
+            }
+            if ui.button("Clear").clicked() {
+                self.platform.art = Default::default();
+                self.platform.mode = Mode::Artwork;
+            }
+            if ui.button("Invert").clicked() {
+                let mut frame = self.platform.frame();
+                for word in frame.lines.iter_mut().flatten().chain(&mut frame.info) {
+                    *word ^= 0x7fffff;
+                }
+                self.platform.art = frame;
+                self.platform.mode = Mode::Artwork;
+            }
+            if ui
+                .button("Copy bits")
+                .on_hover_text("Copy a frame command for --stdin")
+                .clicked()
+            {
+                ui.ctx()
+                    .copy_text(format!("frame {}", self.platform.frame().bits()));
+            }
+            label(
+                ui,
+                "Drop a PNG on the sign to load it. Use black on white, 120 × 16 pixels.",
+            );
+        });
+        if self.image_error.is_empty() {
+            label(
+                ui,
+                "Left draws, right erases. Hold Shift to edit individual segments. Esc finishes drawing. F1 opens controls.",
+            );
+        } else {
+            ui.colored_label(ORANGE, &self.image_error);
+        }
+    }
+
+    pub fn reset_dialog(&mut self, ctx: &egui::Context) -> bool {
+        let dialog = egui::Modal::new("full reset".into())
+            .frame(egui::Frame::popup(&ctx.style()).inner_margin(16))
+            .show(ctx, |ui| {
+                ui.heading("Reset the sign?");
+                ui.label(if self.persist {
+                    "This clears saved departures, custom text, and drawings."
+                } else {
+                    "This clears this session’s departures, custom text, and drawings."
+                });
+                label(
+                    ui,
+                    "All settings return to their defaults and the controller restarts.",
+                );
+                ui.add_space(4.);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        ui.close();
+                    }
+                    action(ui, "Reset and reboot")
+                })
+                .inner
+            });
+        if dialog.should_close() {
+            self.confirm_reset = false;
+        }
+        dialog.inner
+    }
+
+    fn view(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let old = self.appearance.layout;
+            choice(
+                ui,
+                "layout",
+                &mut self.appearance.layout,
+                &[
+                    (Layout::Left, "Clock left"),
+                    (Layout::Right, "Clock right"),
+                    (Layout::NoClock, "No clock"),
+                ],
+                124.,
+            );
+            if old != self.appearance.layout {
+                self.appearance.info_left = self.appearance.layout == Layout::Right;
+                if !fullscreen(ui.ctx()) {
+                    self.resize(ui.ctx());
+                }
+            }
+            ui.checkbox(&mut self.appearance.info_left, "Minutes left");
+            if self.platform.source.is_hsl() {
+                label(ui, "Raide 2 Spår");
+            } else {
+                choice(
+                    ui,
+                    "track",
+                    &mut self.appearance.track,
+                    &[(0, "No decal"), (1, "Raide 1 Spår"), (2, "Raide 2 Spår")],
+                    126.,
+                );
+            }
+            label(ui, "Light");
+            ui.add(Slider::new(&mut self.appearance.light, 0.0..=1.0).show_value(false));
+            ui.separator();
+            for (name, mode) in [
+                ("Blank", Mode::Blank),
+                ("All on", Mode::All),
+                ("Boot", Mode::Boot(0.)),
+            ] {
+                if ui.button(name).clicked() {
+                    self.platform.mode = mode;
+                    self.controls = false;
+                }
+            }
+            if ui.button("Full reset…").clicked() {
+                self.confirm_reset = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Smaller").clicked() {
+                self.width = (self.width - 100.).max(900.);
+                self.resize(ui.ctx());
+            }
+            if ui.button("Larger").clicked() {
+                self.width = (self.width + 100.).min(3600.);
+                self.resize(ui.ctx());
+            }
+            if ui.button("Fullscreen").on_hover_text("F11").clicked() {
+                toggle_fullscreen(ui.ctx());
+            }
+            if ui.checkbox(&mut self.pinned, "Always on top").changed() {
+                let level = if self.pinned {
+                    egui::WindowLevel::AlwaysOnTop
+                } else {
+                    egui::WindowLevel::Normal
+                };
+                ui.ctx()
+                    .send_viewport_cmd(ViewportCommand::WindowLevel(level));
+            }
+            label(ui, "Drag to move   ·   F1 controls   ·   B blank");
+            if ui.button("Minimise").clicked() {
+                ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
+            }
+            if ui.button("Quit").clicked() {
+                ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+            }
+        });
+    }
+}
