@@ -2,7 +2,7 @@
 
 Desktop emulator of Helsinki's old two-line metro platform signs. The original Intel 8085 firmware drives the LCDs, and the speech EPROMs provide six bilingual announcements.
 
-![Vuosaari platform sign showing a six-car train to Ruoholahti](docs/platform.png)
+![Track 2 display showing a six-car train to Ruoholahti](docs/platform.png)
 
 > [!NOTE]
 > All code was written by AI, my part was driving the idea to completion.
@@ -67,7 +67,11 @@ target/release/laiturinaytto --export-audio ./announcements
 
 The display controller runs the original 8085 firmware at 3.072 MHz via [x80-core](https://crates.io/crates/x80-core), modeling the 8155 timer (150 Hz), 600 baud 7E1 station link, shift registers, and row latches. The speech unit is emulated at command level (9600 baud 8N1), decoding bit-reversed 8 kHz µ-law phrases from the five speech EPROMs rather than running the HD63A01 MCU. The Assembly 2013 demo runs sooda's Teensy++ 2.0 firmware on [avr8rs](https://crates.io/crates/avr8rs) with SPI LCD output and PWM audio.
 
-Hardware details, ROM dumps, and startup traces come from Konsta "sooda" Hölttä's [metro_station_display](https://github.com/sooda/metro_station_display) repository and write-ups ([LCD & fonts](http://sooda.dy.fi/2013/4/6/metronayton-fontit-ja-lcd-vayla/), [electrode mapping](http://sooda.dy.fi/2013/8/19/metro-station-display-reverse-engineering/), [startup capture](http://sooda.dy.fi/2013/3/3/lisaa-metronayttojen-ohjauksesta/), [speech unit](http://sooda.dy.fi/2013/7/22/metrolaituripuhekone-puhuu/)). Housing and clock proportions are based on a [Vuosaari station photograph](https://www.toinenlinja.fi/fi/00957).
+Hardware details, ROM dumps, and startup traces come from Konsta "sooda" Hölttä's [metro_station_display](https://github.com/sooda/metro_station_display) repository and write-ups ([LCD & fonts](http://sooda.dy.fi/2013/4/6/metronayton-fontit-ja-lcd-vayla/), [electrode mapping](http://sooda.dy.fi/2013/8/19/metro-station-display-reverse-engineering/), [startup capture](http://sooda.dy.fi/2013/3/3/lisaa-metronayttojen-ohjauksesta/), [speech unit](http://sooda.dy.fi/2013/7/22/metrolaituripuhekone-puhuu/)).
+
+The housing and clock are based on a [Vuosaari station photograph](https://www.toinenlinja.fi/fi/00957) and a photo of the surviving display at Ruoholahti. The track decal sits below the LCDs at the end opposite the clock. A [2010 photo of Hakaniemi](https://commons.wikimedia.org/wiki/File:Hakaniemen_metroasema_3.jpg) shows both layouts side by side, and a [Rautatientori close-up](https://www.toinenlinja.fi/fi/01526) shows the lettering.
+
+The original metro signage used [Haas Helvetica](https://kaupunkiliikenne.fi/content/uploads/2026/01/Rautatientorin-metroasema-haastattelut-saavutettava.pdf#page=18). The [decal artwork](tools/decals.sh) uses [TeX Gyre Heros](https://ctan.org/pkg/tex-gyre-heros) with heavier strokes, adjusted spacing, and a smaller ring over the å. The LCD lettering comes from the original ROMs.
 
 ## Tests
 

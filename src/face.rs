@@ -1,4 +1,4 @@
-//! Geometry in front elevation, measured from the Vuosaari platform photograph.
+//! Front elevation based on photographs of the Vuosaari sign and the last installed display.
 use crate::machine::Display;
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, TextureHandle, Vec2, pos2, vec2};
 use serde::{Deserialize, Serialize};
@@ -8,11 +8,15 @@ const CLOCK: usize = 454;
 const SIGN: usize = 1494;
 const JOIN: usize = 8;
 const HEIGHT: usize = 444;
-const MODULE_X: f32 = 117.;
-const MODULE_Y: f32 = 143.;
 const STEP_X: f32 = 254.;
 const STEP_Y: f32 = 108.;
+const PANEL_X: usize = (SIGN - 5 * STEP_X as usize) / 2;
+const PANEL_Y: usize = 127;
+const PANEL_HEIGHT: usize = 94;
+const MODULE_X: f32 = PANEL_X as f32 + 5.;
+const MODULE_Y: f32 = PANEL_Y as f32 + 19.;
 const PITCH: f32 = 10.2;
+const OFFSETS: [Vec2; 4] = [Vec2::LEFT, Vec2::RIGHT, Vec2::UP, Vec2::DOWN];
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Layout {
@@ -73,6 +77,7 @@ impl Appearance {
 pub struct Face {
     housing: Option<(Layout, TextureHandle)>,
     lcd: Option<(Display, TextureHandle)>,
+    decals: Option<TextureHandle>,
 }
 
 struct Canvas<'a> {
@@ -87,8 +92,8 @@ impl Canvas<'_> {
     }
 
     fn clock(&self, x: f32, minutes: u32) {
-        let center = self.at(x + 227., 233.);
-        let ink = Color32::from_rgb(35, 34, 32);
+        let center = self.at(x + 227., 240.);
+        let ink = Color32::from_rgb(40, 38, 40);
         let direction = |turn: f32| vec2((TAU * turn).sin(), -(TAU * turn).cos()) * self.scale;
         for i in 0..60 {
             let v = direction(i as f32 / 60.);
@@ -106,20 +111,53 @@ impl Canvas<'_> {
         }
         let hour = direction(minutes as f32 / 720.);
         let minute = direction(minutes as f32 / 60.);
-        for (shift, color) in [
-            (vec2(13., 12.), Color32::from_black_alpha(53)),
-            (Vec2::ZERO, ink),
-        ] {
-            let pivot = center + shift * self.scale;
-            for (v, width, length, tail) in [(hour, 15., 78., 29.), (minute, 11., 120., 34.)] {
-                self.painter.line_segment(
-                    [pivot - v * tail, pivot + v * length],
-                    Stroke::new(width * self.scale, color),
-                );
-            }
+        let hands = |pivot: Pos2, color| {
+            let side = hour.rot90() * 7.5;
+            let base = pivot - hour * 28.;
+            let shoulder = pivot + hour * 72.;
+            self.painter.add(egui::Shape::convex_polygon(
+                vec![
+                    base - side,
+                    shoulder - side,
+                    pivot + hour * 80.,
+                    shoulder + side,
+                    base + side,
+                ],
+                color,
+                Stroke::NONE,
+            ));
+            self.painter.line_segment(
+                [pivot - minute * 34., pivot + minute * 121.],
+                Stroke::new(11. * self.scale, color),
+            );
+        };
+        for offset in OFFSETS {
+            let shadow = center + (vec2(-8., 9.) + offset * 2.) * self.scale;
+            hands(shadow, Color32::from_black_alpha(14));
+        }
+        hands(center, ink);
+        self.painter
+            .circle_filled(center, 6. * self.scale, Color32::from_rgb(49, 47, 48));
+    }
+
+    fn track_decal(&self, style: Appearance, decals: &TextureHandle) {
+        // tools/decals.sh renders one complete decal per row at 3× scale.
+        let size = vec2(352., 64.);
+        let x = if style.layout == Layout::Right {
+            42.
+        } else {
+            SIGN as f32 - 42. - size.x
+        };
+        let rect = Rect::from_min_size(self.at(style.sign_x() as f32 + x, 324.), size * self.scale);
+        let uv = Rect::from_min_size(pos2(0., (style.track - 1) as f32 / 3.), vec2(1., 1. / 3.));
+        // The lettering sits on the cover glass, above the recessed panel.
+        for offset in OFFSETS {
+            let shadow = rect.translate((vec2(-3., 7.) + offset * 2.5) * self.scale);
+            self.painter
+                .image(decals.id(), shadow, uv, Color32::from_black_alpha(20));
         }
         self.painter
-            .circle_filled(center, 6. * self.scale, Color32::from_rgb(45, 43, 40));
+            .image(decals.id(), rect, uv, Color32::from_rgb(251, 105, 50));
     }
 }
 
@@ -133,7 +171,7 @@ const MODULE_SIZE: Vec2 = vec2(MODULE_W as f32 / COL_W as f32, COL_H as f32 / CO
 // Transparent padding keeps mipmap filtering from sampling adjacent modules.
 const TILE_W: usize = MODULE_W.next_power_of_two();
 const TILE_H: usize = COL_H.next_power_of_two();
-const LCD_OPTIONS: egui::TextureOptions = egui::TextureOptions {
+const TEXTURE_OPTIONS: egui::TextureOptions = egui::TextureOptions {
     mipmap_mode: Some(egui::TextureFilter::Linear),
     ..egui::TextureOptions::LINEAR
 };
@@ -179,7 +217,7 @@ fn lcd_image(display: &Display) -> egui::ColorImage {
             .collect()
     });
     let mut image = egui::ColorImage::filled([TILE_W * 5, TILE_H * 2], Color32::TRANSPARENT);
-    let colors = [0, 64, 127, 191, 255].map(|a| Color32::from_rgba_unmultiplied(25, 26, 23, a));
+    let colors = [0, 64, 127, 191, 255].map(|a| Color32::from_rgba_unmultiplied(34, 33, 36, a));
     for row in 0..2 {
         let columns = display.lines[row]
             .iter()
@@ -268,7 +306,7 @@ impl Face {
                 style.layout,
                 painter
                     .ctx()
-                    .load_texture("cabinet", image, egui::TextureOptions::LINEAR),
+                    .load_texture("cabinet", image, TEXTURE_OPTIONS),
             ));
         }
         painter.image(
@@ -286,11 +324,11 @@ impl Face {
                 display.clone(),
                 painter
                     .ctx()
-                    .load_texture("lcd", lcd_image(display), LCD_OPTIONS),
+                    .load_texture("lcd", lcd_image(display), TEXTURE_OPTIONS),
             )
         });
         if previous != display {
-            texture.set(lcd_image(display), LCD_OPTIONS);
+            texture.set(lcd_image(display), TEXTURE_OPTIONS);
             previous.clone_from(display);
         }
         for row in 0..2 {
@@ -317,18 +355,15 @@ impl Face {
             }
         }
         if style.track != 0 {
-            let label = format!("Raide {} Spår", style.track);
-            let font = egui::FontId::proportional(58. * scale);
-            let p = c.at(x + 57., 366.);
-            for offset in [0., 1.5, 3.] {
-                painter.text(
-                    p + vec2(offset * scale, 0.),
-                    egui::Align2::LEFT_CENTER,
-                    &label,
-                    font.clone(),
-                    Color32::from_rgb(223, 67, 30),
-                );
-            }
+            let decals = self.decals.get_or_insert_with(|| {
+                let png = image::load_from_memory(include_bytes!("decals.png"))
+                    .unwrap()
+                    .into_rgba8();
+                let size = [png.width() as usize, png.height() as usize];
+                let image = egui::ColorImage::from_rgba_unmultiplied(size, &png);
+                painter.ctx().load_texture("decals", image, TEXTURE_OPTIONS)
+            });
+            c.track_decal(style, decals);
         }
         painter.rect_filled(
             area,
@@ -373,6 +408,25 @@ const ELECTRODES: [&[(u16, u16)]; 23] = [
     &[(200, 755), (100, 755), (150, 895), (200, 895)],
 ];
 
+// White maker's mark printed in the black border of the display glass.
+const AEG: [&[u8; 48]; 15] = [
+    b"....#######.....##############........#####.....",
+    b"....#######.....##############......##########..",
+    b".....#######......#####....###.....#####..####..",
+    b".....#######......#####.....##....#####....###..",
+    b"....########......#####...........####......##..",
+    b"....###.#####.....#####...##.....#####..........",
+    b"....##..#####.....##########.....#####....######",
+    b"...###..#####.....##########.....#####....######",
+    b"...##...######....#####...##.....#####.....####.",
+    b"...###########....#####..........#####.....####.",
+    b"..############....#####......##...####.....####.",
+    b"..###.....#####...#####.....###...#####....####.",
+    b"..##......#####...#####....####....#####..#####.",
+    b"######...#######.##############.....###########.",
+    b"######...#######.#############........######....",
+];
+
 fn housing(style: Appearance) -> egui::ColorImage {
     let width = style.width();
     let mut image = egui::ColorImage::filled([width, HEIGHT], Color32::BLACK);
@@ -387,18 +441,17 @@ fn housing(style: Appearance) -> egui::ColorImage {
             *pixel = Color32::from_rgb(52, 21, 12);
             continue;
         };
-        let mut rgb = panel(u, y, w);
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-        let grain = ((seed >> 24) as f32 - 127.) * 0.044;
-        let glass = x as f32 - y as f32 * 0.58;
-        let reflection = beam(glass, 60., 175.) * 10.
-            + beam(glass, 770., 480.) * 6.
-            + beam(glass, 1280., 86.) * 5.
-            + beam(glass, 1560., 330.) * 8.;
-        for v in &mut rgb {
-            *v += grain + reflection;
+        let grain = ((seed >> 24) as f32 - 127.) * 0.033;
+        let [r, g, b] = panel(u, y, w).map(|v| (v + grain) as u8);
+        *pixel = Color32::from_rgb(r, g, b);
+    }
+    for (y, row) in AEG.iter().enumerate() {
+        for (x, &dot) in row.iter().enumerate() {
+            if dot == b'#' {
+                image[(style.sign_x() + 1395 + x, 422 + y)] = Color32::from_rgb(234, 231, 227);
+            }
         }
-        *pixel = Color32::from_rgb(rgb[0] as u8, rgb[1] as u8, rgb[2] as u8);
     }
     image
 }
@@ -419,61 +472,67 @@ fn panel(x: usize, y: usize, w: usize) -> [f32; 3] {
     let d = ((dx as f32 - 50.).min(0.)).hypot((dy as f32 - 50.).min(0.));
     let dot = ((x + y) % 6) as f32 - 2.5;
     let cross = ((x + HEIGHT - y) % 6) as f32 - 2.5;
-    if d > 17. || dot * dot + cross * cross < (d - 4.) * 0.78 {
-        let v = 7. + beam(d, 37., 3.) * 8. + beam(d, 44., 1.) * 20.;
-        return [v + 1., v, v + 2.];
+    if d > 21. || dot * dot + cross * cross < (d - 4.) * 0.72 {
+        let v = 14. + beam(d, 43., 2.) * 9.;
+        return [v + 1., v, v + 5.];
     }
 
     let xf = x as f32;
     let yf = y as f32;
     let side = dx as f32;
-    let penumbra = (1. - ((edge as f32 - 31.) / 30.).clamp(0., 1.)).powi(2);
-    let mut v = 191. + 13. * yf / 444. - 86. * penumbra;
-    let mut warm = 13.;
-    if (85..369).contains(&y) {
-        let recess = if w == CLOCK { 88 } else { 92 };
-        if dx < recess {
-            v = 143. + 0.64 * (side - 45.) - 62. * penumbra;
-            v -= 38. * beam(yf, 85., 65.);
+    let light = 0.09 * (yf - 220.) + 4. * (xf * 0.006).sin();
+    let mut v = 172. + light;
+    let mut warm = 17.;
+    if (85..373).contains(&y) {
+        let (recess, rail_bottom) = if w == CLOCK { (88., 109.) } else { (92., 118.) };
+        if yf < rail_bottom && yf - 85. < (side - 43.) * 0.75 {
+            // Underside of the top rail and its shadow across the back plate.
+            v = 81. - 16. * beam(yf, rail_bottom - 12., 11.) + 29. * beam(yf, rail_bottom, 9.);
+            warm = 8.;
+        } else if side < recess {
+            v = 139. + light + 0.24 * (side - 45.) - 42. * beam(yf, 85., 47.);
+            warm = 14.;
+        } else if w == CLOCK {
+            v = 164. + light - 18. * beam(side, recess, 63.) - 24. * beam(yf, rail_bottom, 28.);
+            warm = 12.;
         } else {
-            let light = beam(yf, 101., 45.) + beam(yf, 351., 40.);
-            v = 182. + 34. * light - 27. * beam(side, recess as f32, 44.);
-            warm = 17. + 27. * light;
-            if w == CLOCK {
-                v = 222. - 28. * beam(side, 88., 51.) - 43. * beam(yf, 85., 67.);
-                warm = 17.;
-            } else if (124..326).contains(&y) && dx >= 111 {
-                let local_x = ((x - 111) % 254) as f32;
-                let local_y = ((y - 124) % 108) as f32;
-                let joint = local_x.min(254. - local_x);
-                let rim = local_y.min(94. - local_y);
-                warm = 12.;
-                v = 173. - 32. * beam(joint, 0., 3.) + 17. * beam(local_x, 4., 1.5)
-                    - 21. * beam(rim, 0., 2.);
-                if rim < 0. {
-                    v = 195. - 36. * beam(rim, 0., 4.) - 28. * beam(rim, -14., 4.);
-                } else if (5.0..249.0).contains(&local_x) && (18.0..80.0).contains(&local_y) {
-                    let shade = beam(local_y, 18., 13.) * 13. + beam(local_x, 5., 24.) * 6.;
-                    let tone =
-                        114. + 7. * local_y / 80. - shade + ((x - 111) / 254 % 3) as f32 * 1.8;
-                    return [tone, tone + 2., tone - 12.];
-                } else if (4.0..250.0).contains(&local_x) {
-                    v -= 33. * beam(local_y, 17., 3.) - 15. * beam(local_y, 81., 2.);
-                }
-            } else if (344..361).contains(&y) && (376..412).contains(&dx) {
-                v += 25. * beam(yf, 357., 3.) - 39. * beam(yf, 346., 3.);
+            if (PANEL_Y..PANEL_Y + STEP_Y as usize + PANEL_HEIGHT).contains(&y) && dx >= PANEL_X {
+                let local_x = (x - PANEL_X) as f32 % STEP_X;
+                let local_y = (y - PANEL_Y) as f32 % STEP_Y;
+                return lcd_panel(local_x, local_y, light);
             }
-            v -= 54. * beam(yf, 85., 16.);
-            if w == SIGN {
-                v -= 22. * beam(yf, 123., 3.) + 25. * beam(yf, 339., 2.);
-                v += 14. * beam(yf, 125., 1.5) + 10. * beam(yf, 341., 1.5);
+            v = 171. + light - 17. * beam(side, recess, 35.) - 23. * beam(yf, 343., 2.);
+            warm = 10.;
+            if (360..373).contains(&y) && (361..398).contains(&dx) {
+                v += 12. * beam(yf, 362., 2.) - 54. * beam(yf, 370., 2.);
+                v -= 34. * beam(side, 362., 2.);
             }
-            v -= 40. * beam(side, recess as f32, 2.);
         }
+        v -= 31. * beam(side, recess, 2.);
     }
-    v -= 33. * beam(yf, 85., 2.) + 17. * beam(yf, 369., 2.);
-    v += 4. * (xf * 0.006).sin();
-    [v + warm * 0.35, v, v - warm]
+    v -= 23. * beam(yf, 85., 2.) + 12. * beam(yf, 373., 2.);
+    v -= 80. * (1. - ((edge as f32 - 31.) / 25.).clamp(0., 1.)).powi(2);
+    [v + warm * 0.5, v, v - warm]
+}
+
+fn lcd_panel(x: f32, y: f32, light: f32) -> [f32; 3] {
+    let joint = x.min(STEP_X - x);
+    let height = PANEL_HEIGHT as f32;
+    if y >= height {
+        let v = 177. + light - 29. * beam(y, height, 3.) - 22. * beam(y, STEP_Y, 2.);
+        return [v + 5., v, v - 11.];
+    }
+    if (4.0..248.0).contains(&x) && (18.0..80.0).contains(&y) {
+        let v = 161. + light - 11. * beam(y, 18., 11.) - 6. * beam(x, 4., 19.);
+        return [v + 7., v, v - 17.];
+    }
+    let mut v = 156. + light - 39. * beam(joint, 0., 3.) + 12. * beam(x, 4., 2.)
+        - 49. * beam(y, 0., 3.)
+        - 22. * beam(y, height, 2.);
+    if joint > 4. {
+        v -= 35. * beam(y, 17., 2.) - 9. * beam(y, 81., 2.);
+    }
+    [v + 5., v, v - 10.]
 }
 
 #[cfg(test)]
