@@ -11,6 +11,16 @@ Desktop emulator of Helsinki's old two-line metro platform signs. The original I
 
 Requires Rust 1.95+, a C compiler, and OpenGL. The binary includes the [ROMs](roms/README.md). Only live HSL departures need network access.
 
+On Linux, run this script to install or update Laiturinäyttö.
+
+```sh
+./install.sh
+```
+
+The script uses `cargo install` to put `laiturinaytto` in `~/.local/bin` and adds **Laiturinäyttö** to your application menu. It respects `CARGO_INSTALL_ROOT` and `XDG_DATA_HOME`.
+
+You can also run the app from the checkout without installing it.
+
 ```sh
 cargo run --release --locked
 ```
