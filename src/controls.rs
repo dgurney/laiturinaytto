@@ -817,7 +817,12 @@ impl App {
                     ui,
                     "track",
                     &mut self.appearance.track,
-                    &[(0, "No decal"), (1, "Raide 1 Spår"), (2, "Raide 2 Spår")],
+                    &[
+                        (0, "No decal"),
+                        (1, "Raide 1 Spår"),
+                        (2, "Raide 2 Spår"),
+                        (3, "Raide 3 Spår"),
+                    ],
                     126.,
                 );
             }
