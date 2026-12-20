@@ -120,8 +120,6 @@ fn listen() -> Arc<Mutex<Option<Sample>>> {
     latest
 }
 
-// Leave room for wide letters in the ROM's 96-column automatic font.
-const WIDTH: usize = 18;
 const STEP: usize = 3;
 const HOLD: f64 = 5.;
 const INTERVAL: f64 = 2.5;
@@ -130,34 +128,66 @@ const INTERVAL: f64 = 2.5;
 struct Scroll {
     text: Vec<char>,
     start: usize,
+    end: usize,
+    visible: String,
     wait: f64,
 }
 
 impl Scroll {
     fn new(line: &str) -> Self {
-        Self {
+        let mut row = Self {
             text: line.trim().chars().collect(),
-            start: 0,
-            wait: HOLD,
-        }
-    }
-
-    fn visible(&self) -> &[char] {
-        &self.text[self.start..(self.start + WIDTH).min(self.text.len())]
-    }
-
-    fn step(&mut self) {
-        let end = self.text.len() - WIDTH;
-        self.start = if self.start == end {
-            0
-        } else {
-            (self.start + STEP).min(end)
+            ..Self::default()
         };
-        self.wait = if self.start == 0 || self.start == end {
+        if !row.text.is_empty() {
+            row.show(0);
+        }
+        row
+    }
+
+    fn show(&mut self, start: usize) {
+        let rest = &self.text[start..];
+        let mut window = vec![' '];
+        window.extend(rest.iter().take(Packet::TEXT_LIMIT - 1));
+        self.start = start;
+        self.end = self.text.len();
+        if rest.len() < Packet::TEXT_LIMIT && Machine::text_fits(&window) {
+            self.visible = window.iter().collect();
+        } else if start == 0 && Machine::text_fits(rest) {
+            // Drop the left margin if that keeps the whole line still.
+            self.visible = rest.iter().collect();
+        } else {
+            // Find the longest prefix the ROM can draw in one packet.
+            let mut low = 1;
+            let mut high = window.len() + 1;
+            while high - low > 1 {
+                let mid = (low + high) / 2;
+                if Machine::text_fits(&window[..mid]) {
+                    low = mid;
+                } else {
+                    high = mid;
+                }
+            }
+            self.end = start + low - 1;
+            self.visible = window[..low].iter().collect();
+        }
+        self.wait = if start == 0 || self.end == self.text.len() {
             HOLD
         } else {
             INTERVAL
         };
+    }
+
+    fn due(&self) -> bool {
+        self.wait <= 0. && (self.start > 0 || self.end < self.text.len())
+    }
+
+    fn step(&mut self) {
+        if self.end == self.text.len() {
+            self.show(0);
+        } else {
+            self.show(self.start + STEP);
+        }
     }
 }
 
@@ -173,7 +203,7 @@ pub struct Music {
     latest: Arc<Mutex<Option<Sample>>>,
     sample: Sample,
     rows: [Scroll; 2],
-    sent: [Vec<char>; 2],
+    sent: [String; 2],
     last_was_scroll: bool,
     times: [Option<u64>; 2],
 }
@@ -216,12 +246,10 @@ impl Music {
     }
 
     fn send_row(&mut self, row: usize) {
-        let visible = self.rows[row].visible();
-        let mut text = String::from(" ");
-        text.extend(visible);
+        let text = &self.rows[row].visible;
         // ROM centring can take over five seconds for a single row.
-        self.link.transmit(Packet::text(row, &text, '0', 'l'));
-        visible.clone_into(&mut self.sent[row]);
+        self.link.transmit(Packet::text(row, text, '0', 'l'));
+        self.sent[row].clone_from(text);
     }
 
     pub fn advance(&mut self, dt: f64) {
@@ -241,7 +269,7 @@ impl Music {
         let blank = track.lines.iter().all(String::is_empty)
             && track.position.is_none()
             && track.length.is_none();
-        let was_blank = self.sent.iter().all(Vec::is_empty) && self.times == [None; 2];
+        let was_blank = self.sent.iter().all(String::is_empty) && self.times == [None; 2];
         if idle >= 180. || (blank && (!was_blank || idle >= 120.)) {
             self.link.transmit(Packet::parse("0200400N").unwrap());
             self.sent = Default::default();
@@ -251,7 +279,7 @@ impl Music {
 
         // New metadata takes priority over scrolling the previous track.
         for row in 0..2 {
-            if self.rows[row].visible() != self.sent[row] || idle >= 120. {
+            if self.rows[row].visible != self.sent[row] || idle >= 120. {
                 self.rows[row].wait = HOLD;
                 self.send_row(row);
                 return;
@@ -263,7 +291,7 @@ impl Music {
         let times = track.times(self.sample.at.elapsed().as_secs_f64());
         if (!self.last_was_scroll || times == self.times)
             && let Some(row) = (0..2)
-                .filter(|&i| self.rows[i].text.len() > WIDTH && self.rows[i].wait <= 0.)
+                .filter(|&i| self.rows[i].due())
                 .min_by(|&a, &b| self.rows[a].wait.total_cmp(&self.rows[b].wait))
         {
             self.rows[row].step();
@@ -317,17 +345,57 @@ mod tests {
     }
 
     #[test]
+    fn fitting_metadata_stays_still_past_the_scroll_delay() {
+        let latest = Arc::new(Mutex::new(Some(Sample {
+            track: Track {
+                lines: [
+                    "Hope There’s Someone".into(),
+                    "Signals from outer space".into(),
+                ],
+                ..Track::default()
+            },
+            at: Instant::now(),
+        })));
+        let mut music = Music::with_feed(latest);
+        let mut rom = Machine::boot();
+        let lines = [
+            rom.text(0, " Hope There’s Someone", '0', 'l'),
+            rom.text(1, " Signals from outer space", '0', 'l'),
+        ];
+        music.advance(0.);
+        music.advance(2.);
+        music.advance(2.);
+        for _ in 0..3 {
+            music.advance(HOLD);
+            assert!(!music.link.busy());
+            assert_eq!(music.link.display().lines, lines);
+        }
+    }
+
+    #[test]
+    fn wide_letters_can_use_the_margin_but_must_not_be_clipped() {
+        let mut exact = Scroll::new(&"W".repeat(20));
+        exact.wait = 0.;
+        assert_eq!(exact.visible, "W".repeat(20));
+        assert!(!exact.due());
+        let mut long = Scroll::new(&"W".repeat(21));
+        long.wait = 0.;
+        assert_eq!(long.visible, format!(" {}", "W".repeat(19)));
+        assert!(long.due());
+    }
+
+    #[test]
     fn short_rows_stay_put_and_long_rows_reach_the_last_character() {
         let short = Scroll::new("  Lähtö  ");
-        assert_eq!(short.visible().iter().collect::<String>(), "Lähtö");
-        let mut row = Scroll::new("ÅBCDEFGHIJKLMNOPQRSTUVÖ");
+        assert_eq!(short.visible, " Lähtö");
+        let mut row = Scroll::new("ÅBCDEFGHIJKLMNOPQRSTUVWXYZÄÖ");
         for (text, wait) in [
-            ("ÅBCDEFGHIJKLMNOPQR", HOLD),
-            ("DEFGHIJKLMNOPQRSTU", INTERVAL),
-            ("FGHIJKLMNOPQRSTUVÖ", HOLD),
-            ("ÅBCDEFGHIJKLMNOPQR", HOLD),
+            (" ÅBCDEFGHIJKLMNOPQRSTUV", HOLD),
+            (" DEFGHIJKLMNOPQRSTUVWXYZ", INTERVAL),
+            (" GHIJKLMNOPQRSTUVWXYZÄÖ", HOLD),
+            (" ÅBCDEFGHIJKLMNOPQRSTUV", HOLD),
         ] {
-            assert_eq!(row.visible().iter().collect::<String>(), text);
+            assert_eq!(row.visible, text);
             assert_eq!(row.wait, wait);
             row.step();
         }
@@ -337,15 +405,15 @@ mod tests {
     fn scroll_updates_only_the_long_row_without_a_time_source() {
         let latest = Arc::new(Mutex::new(Some(Sample {
             track: Track {
-                lines: ["Signals from outer space".into(), "Artist".into()],
+                lines: ["Signals from outer space tonight".into(), "Artist".into()],
                 ..Track::default()
             },
             at: Instant::now(),
         })));
         let mut music = Music::with_feed(latest);
         let mut rom = Machine::boot();
-        let first = rom.text(0, " Signals from outer", '0', 'l');
-        let second = rom.text(0, " nals from outer sp", '0', 'l');
+        let first = rom.text(0, " Signals from outer space ", '0', 'l');
+        let second = rom.text(0, " nals from outer space", '0', 'l');
         let artist = rom.text(1, " Artist", '0', 'l');
         music.advance(0.);
         music.advance(2.);

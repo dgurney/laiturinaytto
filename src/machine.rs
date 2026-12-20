@@ -418,6 +418,45 @@ impl Machine {
         self.display().clone()
     }
 
+    /// Try the controller's left-aligned automatic font without touching the live sign.
+    #[cfg(target_os = "linux")]
+    pub fn text_fits(text: &[char]) -> bool {
+        if text.len() > Packet::TEXT_LIMIT {
+            return false;
+        }
+        // Resume just before font selection, after the modem has delivered a T command.
+        static LAYOUT: OnceLock<Machine> = OnceLock::new();
+        const SELECT_FONT: u16 = 0x580a;
+        const TEXT_BUFFER: usize = 0xbd0a;
+        const END_OF_TEXT: u16 = 0x4a23;
+        const DRAW_PROPORTIONAL: u16 = 0x58a6;
+        const DRAW_FIXED: u16 = 0x58ac;
+        let mut sign = LAYOUT
+            .get_or_init(|| {
+                let mut sign = Self::boot();
+                sign.transmit(Packet::text(0, "X", '0', 'l'));
+                while sign.cpu.registers().pc != SELECT_FONT {
+                    sign.step();
+                }
+                sign
+            })
+            .clone();
+        for (byte, &c) in sign.board.memory[TEXT_BUFFER..].iter_mut().zip(text) {
+            *byte = encode(c);
+        }
+        sign.board.memory[TEXT_BUFFER + text.len()] = 0;
+        loop {
+            match sign.cpu.registers().pc {
+                END_OF_TEXT => return true,
+                // Drawing starts without reaching the terminator when the last module fills up.
+                DRAW_PROPORTIONAL => return false,
+                // The fallback font has five fixed cells per module.
+                DRAW_FIXED => return text.len() <= 20,
+                _ => sign.step(),
+            }
+        }
+    }
+
     pub fn text(&mut self, row: usize, text: &str, font: char, align: char) -> Line {
         self.send(Packet::text(row, text, font, align));
         self.display().lines[row]
@@ -428,9 +467,11 @@ impl Machine {
 pub struct Packet(Vec<u8>);
 
 impl Packet {
+    pub const TEXT_LIMIT: usize = 32;
+
     pub fn text(row: usize, text: &str, font: char, align: char) -> Self {
         let mut body = format!("{}2000{font}{align}T", row + 1).into_bytes();
-        body.extend(text.chars().take(32).map(encode));
+        body.extend(text.chars().take(Self::TEXT_LIMIT).map(encode));
         Self(body)
     }
 
@@ -448,7 +489,7 @@ impl Packet {
 
     pub fn record(number: u8, row: usize, text: &str) -> Self {
         let mut body = format!("{}B004{number:02}D", row + 1).into_bytes();
-        body.extend(text.chars().take(32).map(encode));
+        body.extend(text.chars().take(Self::TEXT_LIMIT).map(encode));
         Self(body)
     }
 
@@ -464,13 +505,13 @@ impl Packet {
         };
         let face = matches!(header[1], b'1'..=b'3');
         let valid = match header[7] {
-            b'T' => face && matches!(header[0], b'1'..=b'3') && payload.len() <= 32,
+            b'T' => face && matches!(header[0], b'1'..=b'3') && payload.len() <= Self::TEXT_LIMIT,
             b'N' => face && matches!(header[0], b'0'..=b'3') && payload.is_empty(),
             b'D' => {
                 matches!(header[0], b'1' | b'2')
                     && &header[1..5] == b"B004"
                     && header[5..7].iter().all(u8::is_ascii_digit)
-                    && payload.len() <= 32
+                    && payload.len() <= Self::TEXT_LIMIT
             }
             b'E' => {
                 face && &header[2..5] == b"004"
