@@ -1,7 +1,8 @@
 use crate::{
     live::Layout,
+    machine::Packet,
     service::{Clock, Content, Custom, Mode, Platform, Service},
-    speech::{PHRASES, Phrase},
+    speech::{PHRASES, Phrase, gsp::Input},
 };
 use std::io::BufRead;
 use std::sync::mpsc::{self, Receiver};
@@ -11,7 +12,14 @@ pub const HELP: &str = r#"Laiturinäyttö • Helsinki metro
   laiturinaytto [--fullscreen] [--controls] [--width PIXELS] [--stdin]
                 [--show "11 2:30 6"] [--text "Top|Bottom"] [--clock HH:MM]
                 [--scroll "Top|Bottom"] [--say RL] [--image FILE.png]
-  laiturinaytto [--packet BODY] [--stdin]
+  laiturinaytto [--packet BODY] [--read] [--side front|rear] [--stdin]
+  laiturinaytto --modem-scroll TEXT
+  laiturinaytto --modem-scroll-fine TEXT
+  laiturinaytto --modem-image FILE.png   Approximate a picture with T writes
+  laiturinaytto --encode-image FILE.png  Print the three packet commands to stdout
+  laiturinaytto --diagnostics    Run the controller's switch test
+  laiturinaytto --gsp INPUT      Run a speech firmware command or boot program
+  laiturinaytto --probe          Trace stdin in simulated time, without a window
   laiturinaytto --live           Kontula, platform 2 · HSL westbound service
   laiturinaytto --live-two       Kontula, platform 2 · next two departures
   laiturinaytto --mpris          Now playing from the Linux desktop
@@ -28,13 +36,24 @@ Space pauses departures, N advances, A announces, B blanks, F11 toggles fullscre
   text Top|Bottom                  Write two lines in the ROM font
   scroll Top|Bottom                Scroll arbitrary text
   image FILE.png                   Black pixels on a 120 × 16 white canvas
-  packet BODY                      Send a T, E, N, or D command to the 8085
+  modem-image FILE.png             Fit ROM glyphs and send through the modem
+  modem-scroll TEXT                Shift the upper row in 24-column steps at 600 baud
+  modem-scroll-fine TEXT           Shift one mixed-case letter at a time (6 columns)
+  packet BODY                      Write T, E, N, D, S, or L to the 8085
+  read                             Read the selected modem response to stdout
+  side front|rear                  View one output of the controller
+  diagnostics                      Address, font, segments, and watchdog test
+  gsp BYTES                        Speech serial input, e.g. @E+.@A-.A or esc
+  gsp cycle, gsp select 1–6        Run either standalone speech boot program
   frame BITS                       5520 unpadded LCD data bits
   clock system|HH:MM               Local time or a fixed dial
   say RL|KP|IK|MM|VS|S1            Play a recording
   demo [FILE]                      Play or restart next train takes no passengers
   stop, pause, resume, next, blank, test, boot, quit
 
+--probe accepts packet, read, modem-scroll and modem-scroll-fine (one pass),
+modem-image, diagnostics, gsp, wait SECONDS, bits front|rear, and quit.
+Use boot or boot no-speech in --probe to trace a fresh controller startup.
 Command-line sessions do not overwrite saved controls."#;
 
 pub enum Command {
@@ -45,9 +64,15 @@ pub enum Command {
     Demo(Option<std::path::PathBuf>),
     Show(u8, Option<(u8, u8)>, Option<u8>),
     Text(Custom),
-    Packet(crate::machine::Packet),
+    Packet(Packet),
+    Marquee(Vec<Packet>),
+    Rear(bool),
+    Gsp(Input),
     Frame(Box<crate::machine::Display>),
-    Image(std::path::PathBuf),
+    Image {
+        path: std::path::PathBuf,
+        modem: bool,
+    },
     Clock(Clock),
     Say(Phrase),
     Stop,
@@ -66,6 +91,36 @@ fn time(input: &str, max: u8) -> Result<(u8, u8), String> {
         return Err(bad());
     }
     Ok((a, b))
+}
+
+pub fn rear(side: &str) -> Result<bool, String> {
+    match side {
+        "front" => Ok(false),
+        "rear" => Ok(true),
+        _ => Err("Expected front or rear".into()),
+    }
+}
+
+pub fn print_reply(reply: Result<Vec<u8>, &'static str>) {
+    match reply {
+        Ok(body) => println!("reply {}", body.escape_ascii()),
+        Err(error) => eprintln!("{error}"),
+    }
+}
+
+fn speech_input(value: &str) -> Result<Input, String> {
+    match value.split_once(' ').unwrap_or((value, "")) {
+        ("select", number) => match number.parse::<u8>() {
+            Ok(n @ 1..=6) => Ok(Input::Parallel(n)),
+            _ => Err("Select speech input 1 through 6".into()),
+        },
+        ("cycle", "") => Ok(Input::Cycle),
+        ("esc", "") => Ok(Input::Serial(vec![0x1b])),
+        _ if !value.is_empty() && value.len() <= 128 && value.is_ascii() => {
+            Ok(Input::Serial(value.as_bytes().to_vec()))
+        }
+        _ => Err("Supply 1 to 128 ASCII bytes for the speech unit".into()),
+    }
 }
 
 pub fn parse(input: &str) -> Result<Command, String> {
@@ -109,9 +164,21 @@ pub fn parse(input: &str) -> Result<Command, String> {
                 ..Default::default()
             })
         }
-        "packet" => Command::Packet(crate::machine::Packet::parse(value)?),
+        "modem-scroll" | "modem-scroll-fine" => {
+            let fine = verb == "modem-scroll-fine";
+            Packet::check_marquee(value, fine)?;
+            Command::Marquee(Packet::marquee(value, fine))
+        }
+        "packet" => Command::Packet(Packet::parse(value)?),
+        "read" if value.is_empty() => Command::Packet(Packet::Read),
+        "side" => Command::Rear(rear(value)?),
+        "diagnostics" if value.is_empty() => Command::Mode(Mode::Diagnostics(0.)),
+        "gsp" => Command::Gsp(speech_input(value)?),
         "frame" => Command::Frame(Box::new(crate::machine::Display::from_bits(value)?)),
-        "image" => Command::Image(value.into()),
+        "image" | "modem-image" if !value.is_empty() => Command::Image {
+            path: value.into(),
+            modem: verb == "modem-image",
+        },
         "clock" if value == "system" => Command::Clock(Clock::System),
         "clock" => {
             let (h, m) = time(value, 23)?;
@@ -179,6 +246,59 @@ pub fn stdin(ctx: eframe::egui::Context) -> Receiver<Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_and_speech_commands() {
+        assert!(matches!(parse("read"), Ok(Command::Packet(Packet::Read))));
+        assert!(matches!(parse("side rear"), Ok(Command::Rear(true))));
+        assert!(matches!(parse("side front"), Ok(Command::Rear(false))));
+        assert!(matches!(
+            parse("diagnostics"),
+            Ok(Command::Mode(Mode::Diagnostics(0.)))
+        ));
+        assert!(matches!(parse("gsp cycle"), Ok(Command::Gsp(Input::Cycle))));
+        assert!(matches!(
+            parse("gsp select 4"),
+            Ok(Command::Gsp(Input::Parallel(4)))
+        ));
+        assert!(matches!(parse("gsp esc"), Ok(Command::Gsp(Input::Serial(b))) if b == [27]));
+        assert!(
+            matches!(parse("gsp RL KP."), Ok(Command::Gsp(Input::Serial(b))) if b == b"RL KP.")
+        );
+        assert!(
+            matches!(parse("modem-image two words.png"), Ok(Command::Image { modem: true, path }) if path == std::path::Path::new("two words.png"))
+        );
+        for body in [
+            "0200400S00",
+            "0200400L",
+            "3300400N00",
+            "12000nlTF\x19,\t\x7f",
+            "0200400EAB06HIOK0000",
+        ] {
+            assert!(
+                matches!(parse(&format!("packet {body}")), Ok(Command::Packet(Packet::Write(bytes))) if bytes == body.as_bytes())
+            );
+        }
+        for bad in [
+            "gsp",
+            "gsp select",
+            "gsp select 0",
+            "gsp select 7",
+            "gsp Å",
+            "side both",
+            "read 00",
+            "diagnostics 1",
+            "modem-image",
+            "modem-scroll",
+            "modem-scroll /–",
+            "modem-scroll a\tb",
+            "modem-scroll-fine a\x1ab",
+            "packet 0200400S01",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn command_validation() {
         assert!(matches!(

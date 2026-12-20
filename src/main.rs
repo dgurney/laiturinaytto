@@ -18,7 +18,7 @@ use controls::Tab;
 use eframe::egui::{self, Color32, Key, ViewportCommand, vec2};
 use face::{Appearance, Face};
 use service::{Clock, Content, Custom, Mode, Platform, Schedule, Source};
-use speech::{PHRASES, Phrase, Playback};
+use speech::{PHRASES, Playback, Recording, gsp::Gsp};
 use std::{
     path::{Path, PathBuf},
     sync::mpsc::Receiver,
@@ -59,6 +59,7 @@ struct App {
     demo_path: Option<PathBuf>,
     demo_error: String,
     audio: Option<Playback>,
+    gsp: Gsp,
     audio_error: String,
     image_error: String,
     drawing: bool,
@@ -86,6 +87,7 @@ impl App {
             demo_error: String::new(),
             volume: settings.volume,
             audio: None,
+            gsp: Gsp::default(),
             audio_error: String::new(),
             image_error: String::new(),
             drawing: false,
@@ -113,10 +115,10 @@ impl App {
         ctx.request_repaint();
     }
 
-    fn play(&mut self, phrase: Phrase) {
+    fn play(&mut self, phrase: impl Into<Recording>) {
         self.audio = None;
         self.audio_error.clear();
-        match Playback::start(phrase, self.volume) {
+        match Playback::start(phrase.into(), self.volume) {
             Ok(audio) => self.audio = Some(audio),
             Err(error) => {
                 self.audio_error = format!("Audio output failed ({error:?})");
@@ -201,17 +203,32 @@ impl App {
                     self.tab = Tab::Demo;
                 }
             }
-            Command::Packet(packet) => self.platform.packet(packet),
+            Command::Packet(packet) => self.platform.direct().transmit(packet),
+            Command::Marquee(frames) => self.platform.direct().repeat(frames),
+            Command::Rear(rear) => self.platform.rear = rear,
+            Command::Gsp(input) => match self.gsp.execute(input) {
+                Ok(output) => {
+                    print!("{output}");
+                    if let Some(recording) = output.recording() {
+                        self.play(recording);
+                    }
+                }
+                Err(error) => eprintln!("{error}"),
+            },
             Command::Frame(frame) => {
                 self.platform.art = *frame;
                 self.platform.mode = Mode::Artwork;
             }
-            Command::Image(path) => {
+            Command::Image { path, modem } => {
                 self.image_error.clear();
                 match machine::Display::from_png(&path, self.appearance.info_left) {
                     Ok(frame) => {
-                        self.platform.art = frame;
-                        self.platform.mode = Mode::Artwork;
+                        if modem {
+                            self.platform.send_image(&frame);
+                        } else {
+                            self.platform.art = frame;
+                            self.platform.mode = Mode::Artwork;
+                        }
                         self.controls = false;
                     }
                     Err(e) => {
@@ -351,6 +368,9 @@ impl eframe::App for App {
         {
             self.play(phrase);
         }
+        while let Some(reply) = self.platform.take_reply() {
+            commands::print_reply(reply);
+        }
         // Limit the work per frame even when a pipe has a continuous producer.
         for _ in 0..8 {
             let Some(cmd) = self.input.as_ref().and_then(|input| input.try_recv().ok()) else {
@@ -366,7 +386,7 @@ impl eframe::App for App {
                 self.execute(ctx, Command::Demo(Some(path)));
                 self.controls = self.demo.is_none();
             } else {
-                self.execute(ctx, Command::Image(path));
+                self.execute(ctx, Command::Image { path, modem: false });
             }
         }
         if !self.confirm_reset {
@@ -519,8 +539,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 return Ok(());
             }
+            "--probe" => {
+                if std::env::args().len() != 2 {
+                    return Err("Use --probe alone and supply commands on stdin".into());
+                }
+                return match machine::probe::run(
+                    std::io::stdin().lock(),
+                    &mut std::io::stdout().lock(),
+                ) {
+                    Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+                        Err(error.into())
+                    }
+                    _ => Ok(()),
+                };
+            }
+            "--encode-image" => {
+                let image = machine::Display::from_png(Path::new(&value()?), false)?;
+                print!("{}", image.packet_script());
+                return Ok(());
+            }
             "--stdin" => stdin = true,
-            "--live" | "--live-two" | "--mpris" => queue.push(commands::parse(&arg[2..])?),
+            "--live" | "--live-two" | "--mpris" | "--read" | "--diagnostics" => {
+                queue.push(commands::parse(&arg[2..])?)
+            }
             "--demo" => {
                 let path = args.next_if(|s| !s.starts_with('-')).map(PathBuf::from);
                 queue.push(Command::Demo(path));
@@ -528,9 +569,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--width" => width = value()?.parse::<u16>()?.clamp(900, 3600) as f32,
             "--fullscreen" => fullscreen = true,
             "--controls" => controls = true,
-            "--show" | "--text" | "--clock" | "--say" | "--image" | "--packet" | "--scroll" => {
-                queue.push(commands::parse(&format!("{} {}", &arg[2..], value()?))?)
-            }
+            "--show"
+            | "--text"
+            | "--clock"
+            | "--say"
+            | "--image"
+            | "--packet"
+            | "--scroll"
+            | "--modem-scroll"
+            | "--modem-scroll-fine"
+            | "--modem-image"
+            | "--side"
+            | "--gsp" => queue.push(commands::parse(&format!("{} {}", &arg[2..], value()?))?),
             _ => return Err(format!("Unknown option {arg}. See --help.").into()),
         }
     }

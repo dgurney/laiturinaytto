@@ -22,6 +22,7 @@ tempfile = "3"
 ureq = "3.5"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 x80-core = "0.1.0"
+mc6801-core = "0.2.0"
 hound = "3.5"
 image = { version = "0.25", default-features = false, features = ["png"] }
 avr8rs = "0.1.1"
@@ -32,6 +33,9 @@ ring = "0.17"
 opt-level = 1
 
 [profile.dev.package.x80-core]
+opt-level = 3
+
+[profile.dev.package.mc6801-core]
 opt-level = 3
 
 [profile.dev.package.avr8rs]

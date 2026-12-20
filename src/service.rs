@@ -1,7 +1,7 @@
 use crate::{
     live::Live,
     machine::{self, Display, Line, Machine, Message, Packet},
-    speech::Phrase,
+    speech::{Phrase, Recording},
 };
 use chrono::{Local, Timelike};
 use serde::{Deserialize, Serialize};
@@ -138,6 +138,7 @@ pub enum Mode {
     Blank,
     All,
     Boot(f64),
+    Diagnostics(f64),
 }
 
 pub enum Source {
@@ -165,6 +166,7 @@ pub struct Platform {
     pub mode: Mode,
     machine: Machine,
     link: Option<Machine>,
+    pub rear: bool,
     custom_lines: Option<[Line; 2]>,
     pub art: Display,
     ticker: [Vec<u32>; 2],
@@ -193,6 +195,7 @@ impl Platform {
             source: Source::Loop,
             machine: Machine::boot(),
             link: None,
+            rear: false,
             custom_lines: None,
             art: Display::default(),
             mode: Mode::Boot(0.),
@@ -283,12 +286,41 @@ impl Platform {
         }
     }
 
-    pub fn packet(&mut self, packet: Packet) {
+    pub fn direct(&mut self) -> &mut Machine {
         self.source = Source::Loop;
         self.mode = Mode::Direct;
-        self.link
-            .get_or_insert_with(Machine::with_speech)
-            .transmit(packet);
+        self.link.get_or_insert_with(Machine::with_speech)
+    }
+
+    pub fn send_image(&mut self, frame: &Display) {
+        self.rear = false;
+        let link = self.direct();
+        for packet in frame.modem_packets() {
+            link.transmit(packet);
+        }
+    }
+
+    pub fn modem_scroll(&mut self, text: &Custom, fine: bool) {
+        self.rear = false;
+        let link = self.direct();
+        link.transmit(Packet::text(1, &text.lines[1], text.font, text.alignment));
+        link.repeat(Packet::marquee(&text.lines[0], fine));
+    }
+
+    pub fn modem_countdown(&mut self, lines: &[String; 2]) {
+        self.rear = false;
+        let link = self.direct();
+        link.transmit(Packet::departure(0, 2, 6, false));
+        // A rear clear leaves the train latched. S00 re-arms the minute redraw.
+        link.transmit(Packet::Write(b"3300400N".to_vec()));
+        for (row, line) in lines.iter().enumerate() {
+            link.transmit(Packet::text(row, line, '0', 'l'));
+        }
+        link.transmit(Packet::Write(b"0200400S00".to_vec()));
+    }
+
+    pub fn take_reply(&mut self) -> Option<Result<Vec<u8>, &'static str>> {
+        self.link.as_mut()?.take_reply()
     }
 
     pub fn next(&mut self, direction: isize) {
@@ -296,7 +328,11 @@ impl Platform {
         self.restart();
     }
 
-    pub fn advance(&mut self, mut dt: f64) -> Option<Phrase> {
+    pub fn advance(&mut self, mut dt: f64) -> Option<Recording> {
+        if let Mode::Diagnostics(t) = self.mode {
+            self.mode = Mode::Diagnostics(t + dt);
+            return None;
+        }
         if let Mode::Boot(t) = self.mode {
             let time = t + dt;
             if time < Machine::boot_duration() {
@@ -373,7 +409,11 @@ impl Platform {
             && self.remaining <= f64::from(self.schedule.lead)
         {
             self.announced = true;
-            return self.schedule.active().phrase(&self.bank);
+            return self
+                .schedule
+                .active()
+                .phrase(&self.bank)
+                .map(Recording::from);
         }
         None
     }
@@ -388,7 +428,8 @@ impl Platform {
     pub fn frame(&self) -> Display {
         match self.mode {
             Mode::Artwork => self.art.clone(),
-            Mode::Direct => self.link.as_ref().unwrap().display().clone(),
+            Mode::Direct => self.link.as_ref().unwrap().face(self.rear).clone(),
+            Mode::Diagnostics(t) => machine::probe::diagnostic_frame(t, self.rear),
             Mode::Blank => Display::default(),
             Mode::All => Display {
                 lines: [[0x7fffff; 96]; 2],
@@ -422,6 +463,7 @@ impl Platform {
     pub fn wake_after(&self) -> f64 {
         match self.mode {
             Mode::Boot(t) => Machine::next_boot_change(t) - t,
+            Mode::Diagnostics(t) => machine::probe::diagnostic_delay(t),
             Mode::Direct => self.link.as_ref().unwrap().wake_after(),
             Mode::Service => {
                 match &self.source {
@@ -450,6 +492,38 @@ impl Platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_modem_buttons_use_the_same_front_sign() {
+        let text = Custom {
+            lines: ["Café Helsinki".into(), "Kamppi".into()],
+            alignment: 'l',
+            ..Default::default()
+        };
+        let mut p = Platform::new(Schedule::default());
+        p.rear = true;
+        p.modem_scroll(&text, true);
+        assert!(p.mode == Mode::Direct && !p.rear);
+        p.advance(3.2);
+        let initial = p.frame();
+        assert_ne!(initial.lines[0], [0; 96]);
+        assert_ne!(initial.lines[1], [0; 96]);
+        p.advance(1.6);
+        assert_eq!(initial.lines[0][6..], p.frame().lines[0][..90]);
+        assert_eq!(initial.lines[1], p.frame().lines[1]);
+        p.modem_countdown(&text.lines);
+        assert_eq!(p.advance(10.), None);
+        let mut reference = Machine::boot();
+        let rows = [
+            reference.text(0, &text.lines[0], '0', 'l'),
+            reference.text(1, &text.lines[1], '0', 'l'),
+        ];
+        for minute in [2, 1, 0] {
+            assert_eq!(p.frame().lines, rows);
+            assert_eq!(p.frame().info, reference.departure(0, minute, 6).info);
+            assert_eq!(p.advance(60.), None);
+        }
+    }
 
     #[test]
     fn startup_shows_the_rom_checks_before_starting_service() {

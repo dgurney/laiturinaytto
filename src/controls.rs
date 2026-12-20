@@ -3,6 +3,7 @@ use crate::{
     face::Layout,
     fullscreen,
     live::Layout as LiveLayout,
+    machine::Packet,
     service::{Clock, Content, Custom, Mode, Source},
     speech::PHRASES,
     toggle_fullscreen,
@@ -37,7 +38,7 @@ const ALIGN: [(char, &str); 4] = [
     ('l', "Left"),
     ('m', "Centre"),
     ('r', "Right"),
-    ('z', "ROM Z"),
+    ('z', "Modules"),
 ];
 
 #[derive(PartialEq, Copy, Clone)]
@@ -190,7 +191,8 @@ impl App {
                                         self.controls = false;
                                     }
                                     if let Some(a) = &self.audio {
-                                        label(ui, &format!("Playing  {}", a.phrase.code));
+                                        let name = if a.code.len() > 2 { "Sequence" } else { &a.code };
+                                        ui.label(RichText::new(format!("Playing  {name}")).color(MUTED)).on_hover_text(&a.code);
                                     }
                                     if self.platform.mode != Mode::Service
                                         && ui.button("Return to service").clicked()
@@ -541,6 +543,8 @@ impl App {
                 self.draft.lines.swap(0, 1);
             }
         });
+        let [top, bottom] = self.draft.lines.each_ref().map(|line| line.chars().count());
+        let long = top.max(bottom) > Packet::TEXT_LIMIT;
         ui.horizontal(|ui| {
             choice(ui, "font", &mut self.draft.font, &FONTS, 116.);
             ui.add_enabled_ui(!self.draft.scroll, |ui| {
@@ -559,11 +563,6 @@ impl App {
                     Content::Custom(text) => text.clone(),
                 };
             }
-            let long = self
-                .draft
-                .lines
-                .iter()
-                .any(|line| line.chars().count() > 32);
             if long && !self.draft.scroll {
                 label(ui, "Enable scrolling for more than 32 characters.");
             } else {
@@ -580,6 +579,42 @@ impl App {
                         "96 columns per row"
                     },
                 );
+            }
+        });
+        ui.horizontal(|ui| {
+            label(ui, "600 baud modem");
+            ui.separator();
+            label(ui, "Scroll top by");
+            for (fine, name) in [(false, "24 columns"), (true, "6 columns")] {
+                let ready = if bottom > Packet::TEXT_LIMIT {
+                    Err("The fixed bottom row accepts up to 32 characters.")
+                } else {
+                    Packet::check_marquee(&self.draft.lines[0], fine)
+                };
+                let button = ui.add_enabled(ready.is_ok(), Button::new(name));
+                if let Err(message) = ready {
+                    button.on_disabled_hover_text(message);
+                } else if button
+                    .on_hover_text(if fine {
+                        "Move one mixed-case letter at a time. The bottom row stays still."
+                    } else {
+                        "Move five fixed-width capitals at a time. The bottom row stays still."
+                    })
+                    .clicked()
+                {
+                    self.platform.modem_scroll(&self.draft, fine);
+                    self.controls = false;
+                }
+            }
+            ui.separator();
+            if ui
+                .add_enabled(!long, Button::new("2 min countdown"))
+                .on_disabled_hover_text("Use at most 32 characters per row.")
+                .on_hover_text("Run the ROM timer with both rows left-aligned and a six-car train.")
+                .clicked()
+            {
+                self.platform.modem_countdown(&self.draft.lines);
+                self.controls = false;
             }
         });
     }
@@ -678,6 +713,24 @@ impl App {
                 }
             }
             if ui
+                .button("Play all")
+                .on_hover_text("Run the speech ROM’s alphabetical directory (@A+.A)")
+                .clicked()
+            {
+                let output = crate::speech::gsp::Gsp::default().send(b"@A+.A").unwrap();
+                self.play(output.recording().unwrap());
+            }
+            if ui
+                .button("ROM cycle")
+                .on_hover_text(
+                    "One pass of the standalone boot program. Each announcement plays twice.",
+                )
+                .clicked()
+            {
+                let output = self.gsp.execute(crate::speech::gsp::Input::Cycle).unwrap();
+                self.play(output.recording().unwrap());
+            }
+            if ui
                 .add_enabled(self.audio.is_some(), Button::new("Stop"))
                 .clicked()
             {
@@ -745,10 +798,24 @@ impl App {
                 ui.ctx()
                     .copy_text(format!("frame {}", self.platform.frame().bits()));
             }
-            label(
-                ui,
-                "Drop a PNG on the sign to load it. Use black on white, 120 × 16 pixels.",
-            );
+            ui.separator();
+            if ui
+                .button("Via modem")
+                .on_hover_text("Approximate this picture with three text writes on the front face")
+                .clicked()
+            {
+                let frame = self.platform.frame();
+                self.platform.send_image(&frame);
+                self.controls = false;
+            }
+            if ui
+                .button("Copy packets")
+                .on_hover_text("Copy the three modem commands for --stdin or --probe")
+                .clicked()
+            {
+                ui.ctx().copy_text(self.platform.frame().packet_script());
+            }
+            label(ui, "Drop a 120 × 16 PNG, black on white.");
         });
         if self.image_error.is_empty() {
             label(
@@ -864,7 +931,19 @@ impl App {
                 ui.ctx()
                     .send_viewport_cmd(ViewportCommand::WindowLevel(level));
             }
-            label(ui, "Drag to move   ·   F1 controls   ·   B blank");
+            ui.separator();
+            if ui
+                .button("Self-test")
+                .on_hover_text("Run the controller's DIP switch test through WD-Test")
+                .clicked()
+            {
+                self.platform.mode = Mode::Diagnostics(0.);
+                self.controls = false;
+            }
+            if matches!(self.platform.mode, Mode::Direct | Mode::Diagnostics(_)) {
+                ui.checkbox(&mut self.platform.rear, "Rear face");
+            }
+            ui.separator();
             if ui.button("Minimise").clicked() {
                 ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
             }

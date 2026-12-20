@@ -1,4 +1,6 @@
 //! GSP-AS85 phrase directory and bit-reversed G.711 μ-law recordings.
+pub mod gsp;
+
 use miniaudio::{Device, DeviceConfig, DeviceType, Format};
 use std::{
     path::Path,
@@ -12,10 +14,9 @@ const BANKS: [&[u8; 65536]; 5] = [
     include_bytes!("../roms/gspbox/eprom4.bin"),
     include_bytes!("../roms/gspbox/eprom5.bin"),
 ];
-const RATE: u32 = 8000;
+pub const RATE: u32 = 8000;
 pub fn version() -> &'static str {
-    let rom = include_bytes!("../roms/gspbox/mcurom.bin");
-    std::str::from_utf8(&rom[0xf00..0xf0e]).unwrap()
+    std::str::from_utf8(&gsp::MCU[0xf00..0xf0e]).unwrap()
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -76,7 +77,7 @@ impl Phrase {
             .find(|p| p.message == number || (number == 1 && p.message == 11))
     }
 
-    fn pcm(self) -> Vec<i16> {
+    fn descriptor(self) -> usize {
         let rom = BANKS[0];
         let entry = rom[0x1bb..0x209]
             .as_chunks::<13>()
@@ -84,7 +85,12 @@ impl Phrase {
             .iter()
             .find(|bytes| &bytes[..2] == self.code.as_bytes())
             .unwrap();
-        let offset = usize::from(u16::from_be_bytes([entry[7], entry[8]]) & 0x7fff);
+        usize::from(u16::from_be_bytes([entry[7], entry[8]]) & 0x7fff)
+    }
+
+    fn pcm(self) -> Vec<i16> {
+        let rom = BANKS[0];
+        let offset = self.descriptor();
         let mut addr =
             u32::from_be_bytes([0, rom[offset + 5], rom[offset + 6], rom[offset + 7]]) as usize;
         let mut samples = Vec::new();
@@ -120,20 +126,37 @@ impl Phrase {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Recording {
+    pub code: String,
+    pub pcm: Vec<i16>,
+}
+
+impl From<Phrase> for Recording {
+    fn from(phrase: Phrase) -> Self {
+        Self {
+            code: phrase.code.into(),
+            pcm: phrase.pcm(),
+        }
+    }
+}
+
 pub struct Playback {
-    pub phrase: Phrase,
+    pub code: String,
     device: Device,
     start: Instant,
     length: Duration,
 }
 
 impl Playback {
-    pub fn start(phrase: Phrase, volume: f32) -> Result<Self, miniaudio::Error> {
+    pub fn start(
+        Recording { code, pcm }: Recording,
+        volume: f32,
+    ) -> Result<Self, miniaudio::Error> {
         let mut cfg = DeviceConfig::new(DeviceType::Playback);
         cfg.playback_mut().set_format(Format::S16);
         cfg.playback_mut().set_channels(1);
         cfg.set_sample_rate(RATE);
-        let pcm = phrase.pcm();
         let length = Duration::from_secs_f64(pcm.len() as f64 / RATE as f64);
         let mut samples = pcm.into_iter();
         let mut device = Device::new(None, &cfg)?;
@@ -145,7 +168,7 @@ impl Playback {
         device.set_master_volume(volume)?;
         device.start()?;
         Ok(Self {
-            phrase,
+            code,
             device,
             start: Instant::now(),
             length,

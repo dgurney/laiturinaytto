@@ -1,6 +1,6 @@
 # Laiturinäyttö
 
-Desktop emulator of Helsinki's old two-line metro platform signs. The original Intel 8085 firmware drives the LCDs, and the speech EPROMs provide six bilingual announcements.
+Desktop emulator of Helsinki's old two-line metro platform signs. The original Intel 8085 firmware drives the LCDs, and the GSP-AS85 speech firmware plays six bilingual announcements.
 
 ![Track 2 display showing a six-car train to Ruoholahti](docs/platform.png)
 
@@ -9,13 +9,13 @@ Desktop emulator of Helsinki's old two-line metro platform signs. The original I
 
 ## Running
 
-Requires Rust 1.95+, a C compiler, and OpenGL. The [ROMs](roms/README.md) are compiled into the binary; only live HSL departures need network access.
+Requires Rust 1.95+, a C compiler, and OpenGL. The binary includes the [ROMs](roms/README.md). Only live HSL departures need network access.
 
 ```sh
 cargo run --release --locked
 ```
 
-Click the sign or press `F1` for controls (`Esc` hides them), click the clock for clock settings, or drag the housing to move the window.
+Click the sign or press `F1` for controls. Press `Esc` to hide them. Click the clock to adjust it, or drag the housing to move the window.
 
 | Key | Action |
 | --- | --- |
@@ -29,12 +29,13 @@ Click the sign or press `F1` for controls (`Esc` hides them), click the clock fo
 
 ## Modes
 
-Switch modes from the `F1` controls or pass a flag on launch (CLI sessions use defaults without overwriting saved UI settings):
+Press `F1` to choose a mode or pass a flag at launch. Command-line sessions use defaults and preserve your saved settings.
 
-- **Departure loop** (default): station/service loop, custom or scrolling text, announcements, and a pixel editor (drop a PNG onto the sign to convert it to 120×16).
-- **Live HSL departures** (`--live`, `--live-two`): westbound trains at Kontula platform 2 (H0044, stop `1473602`) from HSL's GTFS schedule and GTFS-RT feeds, in bilingual or two-departure Finnish layout. No API key needed; the first run downloads ~88 MB and caches Kontula trips daily.
-- **Now playing** (`--mpris`, Linux): tracks the active MPRIS player over D-Bus.
-- **Assembly 2013 demo** (`--demo FILE`): plays sooda's *[next train takes no passengers](https://www.pouet.net/prod.php?which=61659)*. Drop the release ZIP onto the sign, or pass the ZIP, `demo.hex`, or converted binary ([details](roms/README.md#assembly-2013-demo)).
+- **Departure loop** (default) cycles through your chosen stations and service messages. You can also scroll text, play announcements, and edit pixels. Drop a PNG onto the sign to convert it to 120 × 16.
+- **[Original controller](#original-controller)** accepts station commands (`--packet`, `--modem-scroll`, or `--modem-image`) and runs the built-in self-test (`--diagnostics`).
+- **Live HSL departures** show westbound trains at Kontula platform 2 (H0044, stop `1473602`). Choose a bilingual display (`--live`) or two departures in Finnish (`--live-two`). HSL's GTFS and GTFS-RT feeds need no API key. The app downloads about 88 MB on first use and caches Kontula trips daily.
+- **Now playing** (`--mpris`, Linux) follows the active MPRIS player over D-Bus.
+- **Assembly 2013 demo** (`--demo FILE`) plays sooda's *[next train takes no passengers](https://www.pouet.net/prod.php?which=61659)*. Drop the release ZIP onto the sign or [load the ZIP, `demo.hex`, or converted binary](roms/README.md#assembly-2013-demo).
 
 ## CLI and scripting
 
@@ -47,7 +48,7 @@ target/release/laiturinaytto --scroll "Seuraava juna ei ota matkustajia|Nästa t
 target/release/laiturinaytto --export-audio ./announcements
 ```
 
-`--stdin` reads one command per line (`show`, `text`, `scroll`, `say`, `clock`, `image`, `packet`, `frame`, `live`, `live-two`, `mpris`, `loop`, `demo`, `quit`, etc.):
+`--stdin` reads one command per line. This example shows a countdown and plays the Vuosaari announcement after five seconds.
 
 ```sh
 {
@@ -58,14 +59,54 @@ target/release/laiturinaytto --export-audio ./announcements
 } | target/release/laiturinaytto --stdin
 ```
 
-- `show NUMBER [MIN:SEC [TRAIN]]`: stations `11`–`26`, service messages `03`–`08` (`01` is also Ruoholahti). Train symbols: `0` hidden, `1`–`3` two-car (left/centre/right), `4`–`5` four-car (left/right), `6` six-car.
-- `say CODE`: `RL` (Ruoholahti), `KP` (Kamppi), `IK` (Itäkeskus), `MM` (Mellunmäki), `VS` (Vuosaari), `S1` (no passengers).
-- `packet BODY`: sends a 7-bit `N` (clear), `T` (text), `E` (recall record/train/audio), or `D` (temporary EEPROM write) command to the 8085 at 600 baud; address, framing, and checksum are added automatically. Example: `packet 0200400E02062323MM30` (2 min, 6-car train, record 23, `MM30` announcement).
-- `frame BITS`: 5,520 unpadded bits (96 upper-row columns, 96 lower-row columns, 48 auxiliary columns; per group, 12 upper bits right-to-left then 11 lower bits left-to-right, LSB first).
+- `show NUMBER [MIN:SEC [TRAIN]]` selects a station (`11`–`26`, plus `01` for Ruoholahti) or service message (`03`–`08`). Use `0` to hide the train, `1`–`3` for two cars (left, centre, right), `4`–`5` for four cars (left, right), or `6` for six cars.
+- `say CODE` plays `RL` (Ruoholahti), `KP` (Kamppi), `IK` (Itäkeskus), `MM` (Mellunmäki), `VS` (Vuosaari), or `S1` (no passengers).
+- `frame BITS` takes 5,520 unpadded bits in three groups of 96, 96, and 48 columns (upper, lower, auxiliary). In each group, send 12 upper bits per column right to left, then 11 lower bits per column left to right, least significant bit first.
+
+## Original controller
+
+The [six station commands](docs/firmware.md) use a simulated 600 baud link. The emulator keeps message edits in memory and never opens a physical serial port.
+
+| F1 tab | What to try |
+| --- | --- |
+| **Custom text** | Scroll just the top line by **24 columns** or **6 columns** under **600 baud modem**. Use **Scroll** for smooth host-side motion. **2 min countdown** adds a timer and train. |
+| **Pixels** | **Via modem** approximates a [picture with three text commands](docs/firmware.md#pictures-over-the-modem). **Copy packets** puts them on the clipboard. The CLI equivalents are `--modem-image FILE.png` and `--encode-image FILE.png`. |
+| **Display** | Run **Self-test** and switch to **Rear face** to inspect the other output. |
+| **Announcements** | **Play all** reads the directory alphabetically. **ROM cycle** plays each recording twice in storage order. |
+
+```sh
+sign=target/release/laiturinaytto
+"$sign" --packet '22000blTSTATIC LOWER ROW' --modem-scroll 'HELSINKI METRO   SKANDI TEST'
+"$sign" --modem-scroll-fine 'Café Helsinki     metro'
+"$sign" --diagnostics --side rear
+```
+
+Use `packet BODY` to write text (`T`), clear rows (`N`), recall a departure (`E`), or store a message (`D`). The emulator adds the address, framing, and checksum. To get a reply, select status (`S`) or the saved departure (`L`), then send `read`.
+
+`--probe` runs without a window or sound device. This example starts a two-minute countdown, reads status, advances 61 simulated seconds, and retrieves the original departure.
+
+```sh
+target/release/laiturinaytto --probe <<'EOF'
+packet 0200400E02062323MM30
+packet 0200400S
+read
+wait 61
+packet 0200400L
+read
+EOF
+```
+
+Expect `02004OO` and `0200400L02062323MM30`. The second reply still contains the original two minutes.
+
+Try `--gsp 'IK KP MM.'` to queue three announcements. The [speech guide](docs/speech.md) covers direct commands, standalone programs, and replacement speech data.
 
 ## Emulation notes
 
-The display controller runs the original 8085 firmware at 3.072 MHz via [x80-core](https://crates.io/crates/x80-core), modeling the 8155 timer (150 Hz), 600 baud 7E1 station link, shift registers, and row latches. The speech unit is emulated at command level (9600 baud 8N1), decoding bit-reversed 8 kHz µ-law phrases from the five speech EPROMs rather than running the HD63A01 MCU. The Assembly 2013 demo runs sooda's Teensy++ 2.0 firmware on [avr8rs](https://crates.io/crates/avr8rs) with SPI LCD output and PWM audio.
+[x80-core](https://crates.io/crates/x80-core) runs the original 8085 firmware at 3.072 MHz. The emulator models the 8155 timer (150 Hz), the station link (600 baud, 7E1), and both faces' shift registers and row latches.
+
+A second serial port (9,600 baud, 8N1) connects the optional speech unit. [mc6801-core](https://crates.io/crates/mc6801-core) runs its Hitachi firmware. The app decodes the 8 kHz µ-law output. The `say` and `--export-audio` shortcuts extract clips directly from the five speech EPROMs.
+
+The Assembly 2013 demo runs sooda's Teensy++ 2.0 firmware on [avr8rs](https://crates.io/crates/avr8rs) with SPI LCD output and PWM audio.
 
 Hardware details, ROM dumps, and startup traces come from Konsta "sooda" Hölttä's [metro_station_display](https://github.com/sooda/metro_station_display) repository and write-ups ([LCD & fonts](http://sooda.dy.fi/2013/4/6/metronayton-fontit-ja-lcd-vayla/), [electrode mapping](http://sooda.dy.fi/2013/8/19/metro-station-display-reverse-engineering/), [startup capture](http://sooda.dy.fi/2013/3/3/lisaa-metronayttojen-ohjauksesta/), [speech unit](http://sooda.dy.fi/2013/7/22/metrolaituripuhekone-puhuu/)).
 
@@ -79,7 +120,7 @@ The original metro signage used [Haas Helvetica](https://kaupunkiliikenne.fi/con
 cargo test --locked
 ```
 
-Ignored tests for the demo firmware and live HSL feeds:
+To include the demo firmware and live HSL feeds, run these tests separately.
 
 ```sh
 LAITURINAYTTO_DEMO=/path/to/demo.hex cargo test --release --locked demo:: -- --include-ignored

@@ -133,14 +133,14 @@ fn display_text(line: &str) -> Vec<char> {
     let classes = CanonicalCombiningClassMap::new();
     let decomposition = CanonicalDecomposition::new();
     let mut text = Vec::new();
-    // Compose first so the sign's Nordic letters survive even in decomposed tags.
+    // Compose first so the sign's accented letters survive in decomposed tags.
     for mut c in ComposingNormalizer::new_nfc().normalize_iter(line.trim().chars()) {
         if classes.get_u8(c) != 0 {
             continue;
         }
         // Removing a mark from a symbol can reverse its meaning, e.g. ≠ becomes =.
         while c.is_alphabetic()
-            && !matches!(c, 'Å' | 'Ä' | 'Ö' | 'å' | 'ä' | 'ö')
+            && !matches!(c, 'Å' | 'Ä' | 'Ö' | 'Ü' | 'å' | 'ä' | 'ö' | 'ü' | 'é')
             && let Decomposed::Expansion(base, mark) = decomposition.decompose(c)
             && classes.get_u8(mark) != 0
         {
@@ -429,9 +429,10 @@ mod tests {
     fn accents_take_no_extra_space_and_preserve_native_letters() {
         for (tag, expected) in [
             ("A\u{30a}ke, O\u{308}rjan", " Åke, Örjan"),
-            ("Cafe\u{301} del Mar", " Cafe del Mar"),
+            ("Cafe\u{301} del Mar", " Café del Mar"),
             ("ÅÄÖ åäö Ǻ ǻ", " ÅÄÖ åäö Å å"),
-            ("Beyoncé, Tiësto", " Beyonce, Tiesto"),
+            ("Beyoncé, Tiësto", " Beyoncé, Tiesto"),
+            ("Ü, u\u{308}", " Ü, ü"),
             ("São, ệ, x\u{301}", " Sao, e, x"),
         ] {
             assert_eq!(Scroll::new(tag).visible, expected, "{tag}");
@@ -451,7 +452,7 @@ mod tests {
             ("Øø Ææ ßẞ Ðð Þþ", "Oo AEae ssSS Dd THth"),
             ("Œœ Łł Đđ ı", "OEoe Ll Dd i"),
             ("Ǿǿ Ǽǽ", "Oo AEae"),
-            ("«Été…»\u{a0}‹live›", "\"Ete...\" 'live'"),
+            ("«Été…»\u{a0}‹live›", "\"Eté...\" 'live'"),
             ("‐‑− ≠ ≮ ≯", "--- != >= <="),
             ("F♯ B♭", "F# Bb"),
         ] {
@@ -467,7 +468,7 @@ mod tests {
     fn playback_combines_new_mappings_with_the_packet_encoder() {
         let mut rom = Machine::boot();
         for (tag, expected) in [
-            ("„L’été…“ — Björk", " \"L'ete...\" - Björk"),
+            ("„L’été…“ — Björk", " \"L'été...\" - Björk"),
             ("♪♫♬ 🎵 東京 Ω", " ??? ? ?? ?"),
         ] {
             let row = Scroll::new(tag);

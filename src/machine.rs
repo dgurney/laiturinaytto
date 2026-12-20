@@ -1,8 +1,13 @@
 //! ULAM-H0G controller, modem UART, and the two LCD shift chains.
+mod artwork;
+#[cfg(test)]
+mod firmware_tests;
 mod ports;
+pub mod probe;
 
-use crate::speech::Phrase;
+use crate::speech::Recording;
 use ports::{Modem, SpeechPort, Timer};
+use probe::Serial;
 use std::{collections::VecDeque, sync::OnceLock};
 use x80_core::{
     Bus, Control, MemoryAccess,
@@ -42,6 +47,7 @@ struct Lcd {
     upper: Vec<u8>,
     lower: Vec<u8>,
     front: Display,
+    rear: Display,
     startup: Vec<(u64, Line)>,
     #[cfg(test)]
     transfers: Vec<u64>,
@@ -49,6 +55,10 @@ struct Lcd {
 }
 
 impl Lcd {
+    fn face(&self, rear: bool) -> &Display {
+        if rear { &self.rear } else { &self.front }
+    }
+
     fn clock(&mut self, value: u8) {
         let edges = value & !self.control;
         self.control = value;
@@ -71,6 +81,8 @@ impl Lcd {
             if self.booting && row == 1 {
                 self.startup.push((now, self.front.lines[0]));
             }
+        } else {
+            self.rear.latch(row, &self.upper, &self.lower);
         }
         self.upper.clear();
         self.lower.clear();
@@ -117,6 +129,8 @@ fn bits(wire: &[u8]) -> u32 {
 struct Board {
     memory: Box<[u8]>,
     cycles: u64,
+    switches: u8,
+    trace: Option<probe::Trace>,
     lcd: Lcd,
     modem: Modem,
     timer: Timer,
@@ -135,26 +149,57 @@ impl Bus for Board {
     }
     fn input(&mut self, port: u8) -> u8 {
         match port {
-            0x10 => self.modem.read(self.cycles),
+            0x10 | 0x20 => {
+                let (direction, byte) = if port == 0x10 {
+                    (Serial::FromStation, self.modem.read(self.cycles))
+                } else {
+                    (Serial::FromSpeech, self.speech.read(self.cycles))
+                };
+                if let (Some(byte), Some(trace)) = (byte, &mut self.trace) {
+                    trace.serial(self.cycles, direction, byte);
+                }
+                byte.unwrap_or(0)
+            }
             0x11 => self.modem.status(self.cycles),
-            0x20 => self.speech.read(self.cycles),
             0x21 => self.speech.status(self.cycles),
             0x40 => {
                 let status = self.timer.status(self.cycles);
                 self.handling_timer |= status != 0;
                 status
             }
-            0x41 => 1, // DIP address 00, checksum enabled
+            0x41 => self.switches,
             0x43 => self.lcd.control,
             _ => 0,
         }
     }
     fn output(&mut self, port: u8, value: u8) {
         match port {
-            0x10 => self.modem.write(value, self.cycles),
-            0x20 => self.speech.write(value, self.cycles, self.lcd.booting),
+            0x10 => {
+                self.modem.write(value, self.cycles);
+                if let Some(trace) = &mut self.trace {
+                    trace.serial(self.cycles, Serial::ToStation, value);
+                }
+            }
+            0x20 => {
+                if let Some(trace) = &mut self.trace {
+                    trace.serial(self.cycles, Serial::ToSpeech, value);
+                }
+                if let Some(recording) = self.speech.write(value, self.cycles)
+                    && let Some(trace) = &mut self.trace
+                {
+                    trace.audio(self.cycles + ports::SPEECH_BYTE, recording);
+                }
+            }
             0x40 | 0x44 | 0x45 => self.timer.write(port, value, self.cycles),
-            0x42 => self.lcd.data(value, self.cycles),
+            0x42 => {
+                self.lcd.data(value, self.cycles);
+                if value > 1
+                    && let Some(trace) = &mut self.trace
+                {
+                    let rear = self.lcd.control & 4 != 0;
+                    trace.latch(self.cycles, rear, value >> 1, self.lcd.face(rear));
+                }
+            }
             0x43 => {
                 #[cfg(test)]
                 if self.lcd.booting
@@ -179,6 +224,7 @@ pub struct Machine {
     cpu: I8085,
     board: Board,
     queued: VecDeque<Packet>,
+    repeating: VecDeque<Packet>,
     transmitting: bool,
     completed: u64,
     target: f64,
@@ -187,7 +233,7 @@ pub struct Machine {
 impl Machine {
     fn initial() -> &'static Self {
         static BOOT: OnceLock<Machine> = OnceLock::new();
-        BOOT.get_or_init(|| Self::power_on(false))
+        BOOT.get_or_init(|| Self::power_on(false, None))
     }
 
     pub fn boot() -> Self {
@@ -226,16 +272,19 @@ impl Machine {
     }
 
     pub fn with_speech() -> Self {
-        Self::power_on(true)
+        static CONNECTED: OnceLock<Machine> = OnceLock::new();
+        CONNECTED.get_or_init(|| Self::power_on(true, None)).clone()
     }
 
-    fn power_on(speech: bool) -> Self {
+    fn power_on(speech: bool, trace: Option<probe::Trace>) -> Self {
         let mut memory = vec![0; 65536].into_boxed_slice();
         memory[..0x8000].copy_from_slice(PROGRAM);
         memory[0xc000..0xe000].copy_from_slice(TEXT);
         let mut board = Board {
             memory,
             cycles: 0,
+            trace,
+            switches: 1, // Address 00, checksum enabled
             lcd: Lcd {
                 booting: true,
                 ..Default::default()
@@ -243,9 +292,8 @@ impl Machine {
             modem: Modem::default(),
             timer: Timer::default(),
             handling_timer: false,
-            speech: SpeechPort::default(),
+            speech: SpeechPort::new(speech),
         };
-        board.speech.connected = speech;
         let mut cpu = I8085::default();
         while cpu.registers().pc != MODEM_POLL {
             board.cycles += cpu.step(&mut board).cycles;
@@ -258,12 +306,26 @@ impl Machine {
             cpu,
             board,
             queued: VecDeque::new(),
+            repeating: VecDeque::new(),
             transmitting: false,
         }
     }
 
     pub fn transmit(&mut self, packet: Packet) {
+        self.repeating.clear();
         self.queued.push_back(packet);
+    }
+
+    pub fn repeat(&mut self, frames: Vec<Packet>) {
+        self.repeating = frames.into();
+    }
+
+    fn next_packet(&mut self) -> Option<Packet> {
+        self.queued.pop_front().or_else(|| {
+            let frame = self.repeating.front()?.clone();
+            self.repeating.rotate_left(1);
+            Some(frame)
+        })
     }
 
     /// Very short playlist entries can expire before their transmission starts.
@@ -273,21 +335,34 @@ impl Machine {
     }
 
     pub fn busy(&self) -> bool {
-        self.transmitting || !self.queued.is_empty()
+        self.transmitting || !self.queued.is_empty() || !self.repeating.is_empty()
     }
 
     fn step(&mut self) {
         if self.cpu.registers().pc == MODEM_POLL
             && !self.transmitting
-            && let Some(packet) = self.queued.pop_front()
+            && let Some(packet) = self.next_packet()
         {
             self.board.modem.start(packet, self.board.cycles);
             self.transmitting = true;
         }
         self.board.cycles += self.cpu.step(&mut self.board).cycles;
-        if self.cpu.registers().pc == MODEM_POLL {
+        let pc = self.cpu.registers().pc;
+        if pc == 0x0777 {
+            self.board.modem.acknowledge();
+        }
+        if let Some(trace) = &mut self.board.trace {
+            match pc {
+                0x0264 => trace.note(self.board.cycles, "ROM receive timeout"),
+                0x0a2d if self.cpu.registers().a == 6 => {
+                    trace.note(self.board.cycles, "ROM abandoned EOT wait after ACK");
+                }
+                _ => {}
+            }
+        }
+        if pc == MODEM_POLL {
             self.board.handling_timer = false;
-            if self.transmitting && self.board.modem.finished() {
+            if self.transmitting && self.board.modem.finished(self.board.cycles) {
                 self.transmitting = false;
                 self.completed = self.board.cycles;
             }
@@ -328,7 +403,7 @@ impl Machine {
         (self.board.cycles - self.completed) as f64 / CPU_HZ as f64
     }
 
-    pub fn advance(&mut self, dt: f64) -> Option<Phrase> {
+    pub fn advance(&mut self, dt: f64) -> Option<Recording> {
         // Keep sub-cycle fractions and charge the next frame for any instruction overrun.
         self.target += dt * CPU_HZ as f64;
         let end = self.target.round() as u64;
@@ -353,11 +428,19 @@ impl Machine {
             }
             self.step();
         }
-        self.board.speech.take_phrase(self.board.cycles)
+        self.board.speech.take_recording(self.board.cycles)
     }
 
     pub fn display(&self) -> &Display {
         &self.board.lcd.front
+    }
+
+    pub fn face(&self, rear: bool) -> &Display {
+        self.board.lcd.face(rear)
+    }
+
+    pub fn take_reply(&mut self) -> Option<Result<Vec<u8>, &'static str>> {
+        self.board.modem.replies.pop_front()
     }
 }
 
@@ -396,6 +479,11 @@ pub fn messages() -> Vec<Message> {
 
 fn encode(c: char) -> u8 {
     match c {
+        'Ü' => b'^',
+        'ü' => b'~',
+        'é' => b'`',
+        '█' | '\x7f' => 0x7f,
+        '\t' | '\x19' | '\x1a' => c as u8,
         'Ä' => b'[',
         'Ö' => b'\\',
         'Å' => b']',
@@ -464,7 +552,10 @@ impl Machine {
 }
 
 #[derive(Clone)]
-pub struct Packet(Vec<u8>);
+pub enum Packet {
+    Write(Vec<u8>),
+    Read,
+}
 
 impl Packet {
     pub const TEXT_LIMIT: usize = 32;
@@ -472,7 +563,49 @@ impl Packet {
     pub fn text(row: usize, text: &str, font: char, align: char) -> Self {
         let mut body = format!("{}2000{font}{align}T", row + 1).into_bytes();
         body.extend(text.chars().take(Self::TEXT_LIMIT).map(encode));
-        Self(body)
+        Self::Write(body)
+    }
+
+    pub fn check_marquee(text: &str, fine: bool) -> Result<(), &'static str> {
+        if text.trim().is_empty()
+            || text.chars().count() > 512
+            || text.contains(['\t', '\x19', '\x1a'])
+        {
+            return Err("Supply up to 512 characters without spacing controls");
+        }
+        if !fine
+            && ["/-", "/–", "/—"]
+                .iter()
+                .any(|marker| text.contains(marker))
+        {
+            return Err("Use six-column steps to display the ROM’s /- marker literally");
+        }
+        Ok(())
+    }
+
+    /// Five fixed cells occupy one 24-column module. Move a whole module so
+    /// the four-column fifth cell always contains the same part of a word.
+    pub fn marquee(text: &str, fine: bool) -> Vec<Self> {
+        let mut tape: Vec<u8> = text.chars().map(encode).collect();
+        let (step, width) = if fine { (1, 16) } else { (5, 20) };
+        tape.resize(
+            (tape.len().next_multiple_of(step) + width / 4).max(width),
+            b' ',
+        );
+        let length = tape.len();
+        tape.extend_from_within(..width - step);
+        (0..length)
+            .step_by(step)
+            .map(|start| {
+                let window = &tape[start..start + width];
+                if fine {
+                    return artwork::fine_window(window);
+                }
+                let mut body = b"12000blT".to_vec();
+                body.extend_from_slice(window);
+                Self::Write(body)
+            })
+            .collect()
     }
 
     pub fn minutes(minutes: [Option<u8>; 2]) -> Self {
@@ -484,18 +617,20 @@ impl Packet {
 
     pub fn panels([top, bottom]: [String; 2]) -> Self {
         // The ROM uses a tab to advance to the second 24-column module.
-        Self(format!("32000nlT{top}\t{bottom}").into_bytes())
+        Self::Write(format!("32000nlT{top}\t{bottom}").into_bytes())
     }
 
     pub fn record(number: u8, row: usize, text: &str) -> Self {
         let mut body = format!("{}B004{number:02}D", row + 1).into_bytes();
         body.extend(text.chars().take(Self::TEXT_LIMIT).map(encode));
-        Self(body)
+        Self::Write(body)
     }
 
     pub fn departure(number: u8, minutes: u8, train: u8, blink: bool) -> Self {
         let symbol = u8::from(blink) * 10 + train;
-        Self(format!("0200400E{minutes:02}{symbol:02}{number:02}{number:02}0000").into_bytes())
+        Self::Write(
+            format!("0200400E{minutes:02}{symbol:02}{number:02}{number:02}0000").into_bytes(),
+        )
     }
 
     pub fn parse(body: &str) -> Result<Self, String> {
@@ -504,28 +639,28 @@ impl Packet {
             return Err("Missing controller packet header".into());
         };
         let face = matches!(header[1], b'1'..=b'3');
+        let printable = |b: &u8| (32..=126).contains(b);
+        let text = payload.len() <= 118
+            && payload
+                .iter()
+                .all(|b| matches!(b, 9 | 0x19 | 0x1a | 32..=127));
         let valid = match header[7] {
-            b'T' => face && matches!(header[0], b'1'..=b'3') && payload.len() <= Self::TEXT_LIMIT,
-            b'N' => face && matches!(header[0], b'0'..=b'3') && payload.is_empty(),
-            b'D' => {
-                matches!(header[0], b'1' | b'2')
-                    && &header[1..5] == b"B004"
-                    && header[5..7].iter().all(u8::is_ascii_digit)
-                    && payload.len() <= Self::TEXT_LIMIT
-            }
+            b'T' => face && matches!(header[0], b'1'..=b'3') && text,
+            b'N' => face && matches!(header[0], b'0'..=b'3') && matches!(payload, b"" | b"00"),
+            b'D' => matches!(header[0], b'1' | b'2') && header[1] == b'B' && text,
             b'E' => {
-                face && &header[2..5] == b"004"
-                    && payload.len() == 12
-                    && payload[..8].iter().all(u8::is_ascii_digit)
-                    && payload[2] <= b'1'
-                    && payload[3] <= b'6'
+                face && payload.len() == 12
+                    && payload.iter().all(printable)
+                    && matches!(payload[2], b'0' | b'1')
+                    && matches!(payload[3], b'0'..=b'6')
             }
+            b'L' | b'S' => matches!(payload, b"" | b"00"),
             _ => false,
         };
-        if !valid || !bytes.iter().all(|b| (32..=126).contains(b)) {
-            return Err("Expected a printable 7-bit T, E, N, or D packet for version 004".into());
+        if !valid || !header.iter().all(printable) {
+            return Err("Expected a 7-bit T, E, N, D, S, or L packet".into());
         }
-        Ok(Self(bytes.to_vec()))
+        Ok(Self::Write(bytes.to_vec()))
     }
 }
 

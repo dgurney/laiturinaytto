@@ -1348,6 +1348,7 @@ dependencies = [
  "icu_normalizer",
  "ihex",
  "image",
+ "mc6801-core",
  "om-fork-miniaudio",
  "prost",
  "ring",
@@ -1441,6 +1442,12 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "mc6801-core"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a09200a5a503bfde1b416557dd6972c76331684b07570da2313ec35256d4a031"
 
 [[package]]
 name = "memchr"

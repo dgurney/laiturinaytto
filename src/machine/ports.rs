@@ -1,12 +1,12 @@
 //! Timing of the 8155 and the two 8251s in the modes selected by the ROM.
 use super::{CPU_HZ, Packet, TIMER_HZ};
-use crate::speech::{PHRASES, Phrase};
+use crate::speech::{RATE, Recording, gsp::Gsp};
 use std::collections::VecDeque;
 
 const TIMER_CLOCK: u64 = CPU_HZ / TIMER_HZ;
 // Both 7E1 and 8N1 take ten bit times per character.
 const MODEM_BYTE: u64 = CPU_HZ * 10 / 600;
-const SPEECH_BYTE: u64 = CPU_HZ * 10 / 9600;
+pub(super) const SPEECH_BYTE: u64 = CPU_HZ * 10 / 9600;
 
 #[derive(Clone, Default)]
 pub(super) struct Timer {
@@ -48,19 +48,21 @@ impl Timer {
 
 #[derive(Clone, Default)]
 struct Uart<const BYTE: u64> {
-    rx: VecDeque<u8>,
-    rx_at: u64,
+    rx: VecDeque<(u64, u8)>,
     tx_empty: u64,
 }
 
 impl<const BYTE: u64> Uart<BYTE> {
     fn receive(&mut self, start: u64, bytes: impl IntoIterator<Item = u8>) {
-        self.rx_at = start + BYTE;
-        self.rx.extend(bytes);
+        let mut end = self.rx.back().map_or(start, |&(at, _)| at.max(start));
+        for byte in bytes {
+            end += BYTE;
+            self.rx.push_back((end, byte));
+        }
     }
 
     fn ready(&self, now: u64) -> bool {
-        !self.rx.is_empty() && now >= self.rx_at
+        self.rx.front().is_some_and(|&(at, _)| at <= now)
     }
 
     fn status(&self, now: u64) -> u8 {
@@ -68,72 +70,134 @@ impl<const BYTE: u64> Uart<BYTE> {
         1 | (u8::from(self.ready(now)) << 1) | (u8::from(now >= self.tx_empty) << 2)
     }
 
-    fn read(&mut self, now: u64) -> u8 {
+    fn read(&mut self, now: u64) -> Option<u8> {
         if !self.ready(now) {
-            return 0;
+            return None;
         }
-        self.rx_at += BYTE;
-        self.rx.pop_front().unwrap()
+        // The 8251 only retains the last completed byte on overrun.
+        while self.rx.get(1).is_some_and(|&(at, _)| at <= now) {
+            self.rx.pop_front();
+        }
+        self.rx.pop_front().map(|(_, byte)| byte)
     }
 }
 
 #[derive(Clone, Default)]
 pub(super) struct Modem {
     uart: Uart<MODEM_BYTE>,
-    body: Option<Packet>,
-    ack: Vec<u8>,
+    request: Option<Packet>,
+    ack_deadline: Option<u64>,
+    response: Vec<u8>,
+    pub replies: VecDeque<Result<Vec<u8>, &'static str>>,
 }
 
 impl Modem {
     pub fn start(&mut self, packet: Packet, now: u64) {
-        self.body = Some(packet);
-        self.uart.receive(now, *b"01\x05"); // address, ENQ
+        let address = match packet {
+            Packet::Write(_) => *b"01",
+            Packet::Read => *b"00",
+        };
+        // Retry at a different phase of the 8155. The longest frame fits
+        // inside two periods, but the first count can come just after STX.
+        self.ack_deadline =
+            matches!(packet, Packet::Write(_)).then_some(now + 7 * 205 * TIMER_CLOCK / 3);
+        self.request = Some(packet);
+        self.response.clear();
+        self.uart.receive(now, [address[0], address[1], 5]); // ENQ
     }
 
-    pub fn finished(&self) -> bool {
-        self.body.is_none() && self.uart.rx.is_empty()
+    pub fn finished(&mut self, now: u64) -> bool {
+        if !self.uart.rx.is_empty() {
+            return false;
+        }
+        // A redraw can drain the ENQ via IN 10 at 413Dh. A cancelled
+        // frame also comes back here with its request still pending.
+        if let Some(packet) = self.request.take() {
+            self.start(packet, now);
+            return false;
+        }
+        true
     }
 
-    pub fn read(&mut self, now: u64) -> u8 {
+    pub fn read(&mut self, now: u64) -> Option<u8> {
         self.uart.read(now)
     }
 
-    pub fn status(&self, now: u64) -> u8 {
+    pub fn status(&mut self, now: u64) -> u8 {
+        if self.ack_deadline.is_some_and(|at| now >= at) {
+            // After two terminal counts the ROM abandons a long frame and
+            // waits for a new STX. Cancel with EOT before retrying.
+            self.ack_deadline = None;
+            self.uart.receive(now, [4]);
+        }
         self.uart.status(now)
     }
 
     pub fn write(&mut self, byte: u8, now: u64) {
         let end = now + MODEM_BYTE;
         self.uart.tx_empty = end;
-        self.ack.push(byte);
-        if self.ack.len() != 6 {
-            return;
+        self.response.push(byte);
+        match self.response.as_slice() {
+            b"\x7f\x7f\x100\x7f\x7f" => {
+                let Some(Packet::Write(body)) = &self.request else {
+                    unreachable!()
+                };
+                let bcc = checksum(body);
+                self.uart.receive(
+                    end,
+                    [2].into_iter().chain(body.iter().copied()).chain([3, bcc]),
+                );
+            }
+            b"\x7f\x7f\x101\x7f\x7f" => {
+                self.request = None;
+                self.ack_deadline = None;
+                self.uart.receive(end, [4]); // EOT
+            }
+            _ => return,
         }
-        // The station waits for the last padding byte before changing direction.
-        if let Some(Packet(body)) = self.body.take() {
-            assert_eq!(self.ack, b"\x7f\x7f\x100\x7f\x7f");
-            let bcc = body.iter().fold(3, |acc, b| acc ^ b);
-            self.uart
-                .receive(end, [2].into_iter().chain(body).chain([3, bcc]));
-        } else {
-            assert_eq!(self.ack, b"\x7f\x7f\x101\x7f\x7f");
-            self.uart.receive(end, [4]); // EOT releases the command for execution
-        }
-        self.ack.clear();
+        self.response.clear();
     }
+
+    /// The ROM has finished shifting its reply and is waiting for DLE 1.
+    pub fn acknowledge(&mut self) {
+        self.request = None;
+        let reply = match self.response.as_slice() {
+            [0x7f, 0x7f, 2, body @ .., 3, bcc, 0x7f, 0x7f] if checksum(body) == *bcc => {
+                self.uart.receive(self.uart.tx_empty, [0x10, b'1']);
+                Ok(body.to_vec())
+            }
+            _ => {
+                // In particular, the sender treats a BCC of 17h as an end marker.
+                self.uart.receive(self.uart.tx_empty, [4]);
+                Err("Incomplete or corrupt modem reply")
+            }
+        };
+        self.replies.push_back(reply);
+    }
+}
+
+fn checksum(body: &[u8]) -> u8 {
+    body.iter().fold(3, |acc, b| acc ^ b) // Include ETX, exclude STX.
 }
 
 /// Transmitting still takes time with the speech unit unplugged.
 #[derive(Clone, Default)]
 pub(super) struct SpeechPort {
-    pub connected: bool,
     uart: Uart<SPEECH_BYTE>,
-    input: Vec<u8>,
-    phrase: Option<Phrase>,
+    unit: Option<Gsp>,
+    playing_until: u64,
+    recording: Option<Recording>,
 }
 
 impl SpeechPort {
-    pub fn read(&mut self, now: u64) -> u8 {
+    pub fn new(connected: bool) -> Self {
+        Self {
+            unit: connected.then(Gsp::default),
+            ..Default::default()
+        }
+    }
+
+    pub fn read(&mut self, now: u64) -> Option<u8> {
         self.uart.read(now)
     }
 
@@ -141,35 +205,27 @@ impl SpeechPort {
         self.uart.status(now)
     }
 
-    pub fn take_phrase(&mut self, now: u64) -> Option<Phrase> {
+    pub fn take_recording(&mut self, now: u64) -> Option<Recording> {
         if now >= self.uart.tx_empty {
-            self.phrase.take()
+            self.recording.take()
         } else {
             None
         }
     }
 
-    pub fn write(&mut self, byte: u8, now: u64, booting: bool) {
-        self.uart.tx_empty = now + SPEECH_BYTE;
-        if !self.connected {
-            return;
+    pub fn write(&mut self, byte: u8, now: u64) -> Option<&Recording> {
+        let end = now + SPEECH_BYTE;
+        self.uart.tx_empty = end;
+        let unit = self.unit.as_mut()?;
+        // F890 disables the serial interrupt during playback.
+        if end < self.playing_until {
+            return None;
         }
-        if byte != b'.' {
-            self.input.push(byte);
-            return;
-        }
-        match self.input.as_slice() {
-            b"@E+" => self
-                .uart
-                .receive(self.uart.tx_empty, [if booting { b'\r' } else { b':' }]),
-            b"@I" => self.uart.rx.clear(),
-            command => {
-                if let Some(p) = PHRASES.iter().find(|p| p.code.as_bytes() == command) {
-                    self.phrase = Some(*p);
-                }
-            }
-        }
-        self.input.clear();
+        let mut output = unit.send(&[byte]).ok()?;
+        self.uart.receive(end, std::mem::take(&mut output.serial));
+        let recording = output.recording()?;
+        self.playing_until = end + recording.pcm.len() as u64 * CPU_HZ / u64::from(RATE);
+        Some(self.recording.insert(recording))
     }
 }
 
@@ -186,7 +242,7 @@ mod tests {
             now += 51_200;
             assert_eq!(modem.status(now - 1), 5);
             assert_eq!(modem.status(now), 7);
-            assert_eq!(modem.read(now), byte);
+            assert_eq!(modem.read(now), Some(byte));
         }
         for byte in *b"\x7f\x7f\x100\x7f\x7f" {
             modem.write(byte, now);
@@ -195,7 +251,7 @@ mod tests {
             assert_eq!(modem.status(now), 5);
         }
         assert_eq!(modem.status(now + 51_199), 5);
-        assert_eq!(modem.read(now + 51_200), 2);
+        assert_eq!(modem.read(now + 51_200), Some(2));
     }
 
     #[test]
