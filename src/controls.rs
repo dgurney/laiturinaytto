@@ -425,13 +425,7 @@ impl App {
                         {
                             let service = s.edit();
                             service.content = Content::Stored(i);
-                            let notice = (3..=8).contains(&msg.number);
-                            service.show_time = !notice;
-                            if notice {
-                                service.train = 0;
-                            } else if service.train == 0 {
-                                service.train = 6;
-                            }
+                            service.apply_message_display_defaults(msg.number);
                             restart = true;
                         }
                     }

@@ -69,18 +69,35 @@ pub struct Service {
 
 impl Default for Service {
     fn default() -> Self {
-        Self {
-            content: Content::Stored(7),
+        let number = 5;
+        let index = machine::messages()
+            .iter()
+            .position(|message| message.number == number)
+            .expect("ROM missing service message 05");
+        let mut service = Self {
+            content: Content::Stored(index),
             minutes: 2,
             seconds: 30,
-            train: 6,
-            show_time: true,
+            train: 0,
+            show_time: false,
             blink: true,
-        }
+        };
+        service.apply_message_display_defaults(number);
+        service
     }
 }
 
 impl Service {
+    pub fn apply_message_display_defaults(&mut self, number: u8) {
+        let notice = (3..=8).contains(&number);
+        self.show_time = !notice;
+        if notice {
+            self.train = 0;
+        } else if self.train == 0 {
+            self.train = 6;
+        }
+    }
+
     pub fn duration(&self) -> f64 {
         (f64::from(self.minutes) * 60. + f64::from(self.seconds)).max(1.)
     }
@@ -556,13 +573,29 @@ mod tests {
         assert!(p.mode == Mode::Service);
         assert_eq!(p.remaining, 149.);
         assert_eq!(p.frame(), Display::default());
-        p.advance(1.);
-        assert_eq!(p.frame(), Machine::boot().departure(11, 2, 6));
+        p.advance(2.);
+        assert_eq!(p.frame(), Machine::boot().departure(5, 0, 0));
+        assert_eq!(p.frame().info, [0; 48]);
+    }
+
+    fn ruoholahti_service() -> Service {
+        Service {
+            content: Content::Stored(
+                machine::messages()
+                    .iter()
+                    .position(|message| message.number == 11)
+                    .unwrap(),
+            ),
+            train: 6,
+            show_time: true,
+            ..Service::default()
+        }
     }
 
     #[test]
     fn countdown_blink_and_voice() {
         let mut p = Platform::new(Schedule {
+            list: vec![ruoholahti_service()],
             announce: true,
             ..Default::default()
         });
@@ -599,12 +632,15 @@ mod tests {
         });
         p.advance(9999.);
         assert_eq!(p.remaining, 150.);
-        assert_eq!(p.frame(), Machine::boot().departure(11, 2, 6));
+        assert_eq!(p.frame(), Machine::boot().departure(5, 0, 0));
     }
 
     #[test]
     fn playlist_preserves_overrun_and_repeats() {
-        let mut p = Platform::new(Schedule::default());
+        let mut p = Platform::new(Schedule {
+            list: vec![ruoholahti_service()],
+            ..Default::default()
+        });
         p.advance(Machine::boot_duration() + 2.);
         let original = p.frame();
         p.schedule.list.push(Service {
