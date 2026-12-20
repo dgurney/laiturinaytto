@@ -280,9 +280,9 @@ impl App {
                     if ui
                         .add(Slider::new(&mut self.volume, 0.0..=1.0).show_value(false))
                         .changed()
-                        && let Err(error) = audio.set_master_volume(self.volume)
+                        && let Err(error) = audio.set_volume(self.volume)
                     {
-                        eprintln!("Could not set demo volume ({error:?})");
+                        eprintln!("Could not set demo volume ({error})");
                     }
                 }
                 ui.button("Stop demo").clicked()
@@ -739,7 +739,7 @@ impl App {
                 && let Some(audio) = &self.audio
                 && let Err(e) = audio.set_volume(self.volume)
             {
-                self.audio_error = e.to_string();
+                self.audio_error = e;
             }
             if !self.platform.source.is_loop() {
                 label(

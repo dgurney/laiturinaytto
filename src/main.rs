@@ -1,4 +1,5 @@
 mod art;
+mod audio;
 mod commands;
 mod controls;
 mod demo;
@@ -121,7 +122,7 @@ impl App {
         match Playback::start(phrase.into(), self.volume) {
             Ok(audio) => self.audio = Some(audio),
             Err(error) => {
-                self.audio_error = format!("Audio output failed ({error:?})");
+                self.audio_error = format!("Audio output failed ({error})");
                 eprintln!("{}", self.audio_error);
                 self.controls = true;
                 self.tab = Tab::Audio;
@@ -595,7 +596,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         centered: true,
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Laiturinäyttö",
         opts,
         Box::new(move |cc| {
@@ -625,7 +626,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(Box::new(app))
         }),
-    )?;
+    );
+    audio::shutdown();
+    result?;
     Ok(())
 }
 

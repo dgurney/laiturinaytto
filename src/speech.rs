@@ -1,7 +1,7 @@
 //! GSP-AS85 phrase directory and bit-reversed G.711 μ-law recordings.
 pub mod gsp;
 
-use miniaudio::{Device, DeviceConfig, DeviceType, Format};
+use crate::audio::Device;
 use std::{
     path::Path,
     time::{Duration, Instant},
@@ -149,24 +149,14 @@ pub struct Playback {
 }
 
 impl Playback {
-    pub fn start(
-        Recording { code, pcm }: Recording,
-        volume: f32,
-    ) -> Result<Self, miniaudio::Error> {
-        let mut cfg = DeviceConfig::new(DeviceType::Playback);
-        cfg.playback_mut().set_format(Format::S16);
-        cfg.playback_mut().set_channels(1);
-        cfg.set_sample_rate(RATE);
+    pub fn start(Recording { code, pcm }: Recording, volume: f32) -> Result<Self, String> {
         let length = Duration::from_secs_f64(pcm.len() as f64 / RATE as f64);
         let mut samples = pcm.into_iter();
-        let mut device = Device::new(None, &cfg)?;
-        device.set_data_callback(move |_, output, _| {
-            for s in output.as_samples_mut::<i16>() {
+        let device = Device::start(RATE, volume, move |output| {
+            for s in output {
                 *s = samples.next().unwrap_or_default();
             }
-        });
-        device.set_master_volume(volume)?;
-        device.start()?;
+        })?;
         Ok(Self {
             code,
             device,
@@ -175,8 +165,8 @@ impl Playback {
         })
     }
 
-    pub fn set_volume(&self, volume: f32) -> Result<(), miniaudio::Error> {
-        self.device.set_master_volume(volume)
+    pub fn set_volume(&self, volume: f32) -> Result<(), String> {
+        self.device.set_volume(volume)
     }
 
     pub fn finished(&self) -> bool {

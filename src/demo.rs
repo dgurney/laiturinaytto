@@ -1,7 +1,7 @@
 //! sooda's Assembly 2013 demo drives the LCDs from a Teensy++ 2.0.
+use crate::audio::Device;
 use crate::machine::Display;
 use avr8rs::sim::cpu::{Bus, Cpu, avr_interrupt, execute};
-use miniaudio::{Device, DeviceConfig, DeviceType, Format};
 use ring::digest::{SHA256, digest};
 use std::{
     fs::File,
@@ -44,8 +44,7 @@ impl Firmware {
             return Err("File is larger than the original release".into());
         }
         if bytes.starts_with(b"PK\x03\x04") {
-            let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
-            bytes = Vec::new();
+            let mut archive = zip::ZipArchive::new(Cursor::new(std::mem::take(&mut bytes)))?;
             archive
                 .by_name("demo.hex")?
                 .take(MAX_BYTES)
@@ -254,34 +253,20 @@ impl Timeline {
         });
         buffer[offset..].fill(0);
     }
-
-    fn audio(self: &Arc<Self>, volume: f32) -> Result<Device, miniaudio::Error> {
-        let mut cfg = DeviceConfig::new(DeviceType::Playback);
-        cfg.playback_mut().set_format(Format::S16);
-        cfg.playback_mut().set_channels(1);
-        cfg.set_sample_rate(RATE as u32);
-        let mut device = Device::new(None, &cfg)?;
-        let timeline = self.clone();
-        device.set_data_callback(move |_, output, _| {
-            timeline.fill_audio(output.as_samples_mut::<i16>());
-        });
-        device.set_master_volume(volume)?;
-        device.start()?;
-        Ok(device)
-    }
 }
 
 pub struct Player {
     timeline: Arc<Timeline>,
-    pub audio: Result<Device, miniaudio::Error>,
+    pub audio: Result<Device, String>,
 }
 
 impl Player {
     pub fn new(firmware: Firmware, volume: f32) -> Self {
         let timeline = Timeline::new(firmware);
-        let audio = timeline.audio(volume);
-        if let Err(error) = audio {
-            eprintln!("Playing demo without audio ({error:?})");
+        let source = timeline.clone();
+        let audio = Device::start(RATE as u32, volume, move |output| source.fill_audio(output));
+        if let Err(error) = &audio {
+            eprintln!("Playing demo without audio ({error})");
         }
         Self { timeline, audio }
     }
@@ -397,7 +382,7 @@ mod tests {
         });
         let player = Player {
             timeline: timeline.clone(),
-            audio: Err(miniaudio::Error::NoBackend),
+            audio: Err("No audio device".into()),
         };
         for (index, sample) in [0, 255].into_iter().enumerate() {
             timeline.frames[index].get_or_init(|| Frame {

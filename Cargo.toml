@@ -14,7 +14,7 @@ chrono-tz = "0.10"
 csv = "1.4"
 dirs = "6"
 eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "persistence"] }
-miniaudio = { package = "om-fork-miniaudio", version = "0.12.2", default-features = false, features = ["ma-no-null", "ma-no-decoding"] }
+sdl3-sys = { version = "=0.7.2", default-features = false, features = ["use-pkg-config"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 prost = "0.14"
@@ -28,6 +28,12 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 avr8rs = "0.1.1"
 ihex = "3"
 ring = "0.17"
+
+[features]
+sdl3-from-source = ["sdl3-sys/build-from-source-static"]
+
+[target.'cfg(windows)'.dependencies]
+sdl3-sys = { version = "=0.7.2", default-features = false, features = ["build-from-source-static"] }
 
 [profile.dev]
 opt-level = 1

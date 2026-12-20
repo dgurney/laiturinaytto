@@ -11,6 +11,12 @@ Desktop emulator of Helsinki's old two-line metro platform signs. The original I
 
 Requires Rust 1.95+, a C compiler, and OpenGL. The binary includes the [ROMs](roms/README.md). Only live HSL departures need network access.
 
+- **macOS** requires Xcode Command Line Tools, SDL3 3.4+, and pkg-config (`brew install sdl3 pkgconf`).
+- **Linux** requires pkg-config and SDL3 3.4+ development files.
+- **Windows** builds SDL3 from source with CMake.
+
+On macOS or Linux, you can also build SDL3 from source with `cargo run --release --locked --features sdl3-from-source`. This requires CMake and, on Linux, [SDL's build dependencies](https://wiki.libsdl.org/SDL3/README-linux#build-dependencies).
+
 On Linux, run this script to install or update Laiturinäyttö.
 
 ```sh
