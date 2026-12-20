@@ -129,12 +129,18 @@ const HOLD: f64 = 5.;
 const INTERVAL: f64 = 2.5;
 
 fn display_text(line: &str) -> Vec<char> {
-    let line = line.replace('\u{200b}', "");
+    let line = line.replace(['\u{200b}', '\u{fe0e}', '\u{fe0f}'], "");
     let classes = CanonicalCombiningClassMap::new();
     let decomposition = CanonicalDecomposition::new();
     let mut text = Vec::new();
-    // Compose first so the sign's accented letters survive in decomposed tags.
-    for mut c in ComposingNormalizer::new_nfc().normalize_iter(line.trim().chars()) {
+    // NFKC splits double primes and turns a standalone acute into a space and a mark.
+    let chars = line.trim().chars().map(|c| match c {
+        '″' | '‶' => '"',
+        '´' => '\'',
+        _ => c,
+    });
+    // Fold compatibility forms (e.g. fullwidth punctuation) and compose accents.
+    for mut c in ComposingNormalizer::new_nfkc().normalize_iter(chars) {
         if classes.get_u8(c) != 0 {
             continue;
         }
@@ -162,10 +168,14 @@ fn display_text(line: &str) -> Vec<char> {
             'Ł' => "L",
             'ł' => "l",
             'ı' => "i",
-            '…' => "...",
+            // The ROM uses these ASCII punctuation slots for accented letters.
+            '[' | '{' => "(",
+            ']' | '}' => ")",
+            '\\' | '⁄' | '∕' => "/",
+            '|' | '~' | '‐' | '‒' | '―' | '−' => "-",
+            '^' | '`' | '′' | '‵' | 'ʼ' | '‹' | '›' | '‚' | '‛' => "'",
+            '·' | '•' | '⋅' | '∙' | '‧' | '・' | '。' => ".",
             '«' | '»' | '„' | '‟' => "\"",
-            '‹' | '›' | '‚' | '‛' => "'",
-            '‐' | '‑' | '‒' | '−' => "-",
             '≠' => "!=",
             '≮' => ">=",
             '≯' => "<=",
@@ -465,9 +475,36 @@ mod tests {
     }
 
     #[test]
+    fn playback_normalizes_compatibility_punctuation() {
+        for (tag, expected) in [
+            ("\u{2024} ‥ … ﹒ ．", ". .. ... . ."),
+            ("‼ ⁇ ⁈ ⁉️", "!! ?? ?! !?"),
+            ("⁺⁼⁽⁾ ₊₌₍₎ ⩴ ⩵ ⩶ ﬩", "+=() +=() ::= == === +"),
+            ("︐︓︔︕︖ ︙ ︰ ︳︴︵︶﹍﹎﹏", ",:;!? ... .. __()___"),
+            ("﹐﹔﹕﹖﹗﹙﹚﹟﹠﹡﹢﹣﹤﹥﹦﹩﹪﹫", ",;:?!()#&*+-<>=$%@"),
+            (
+                "！＂＃＄％＆＇（）＊＋，－／：；＜＝＞？＠＿",
+                "!\"#$%&'()*+,-/:;<=>?@_",
+            ),
+            ("·•⋅ ′″ ‵‶ ´", "... '\" '\" '"),
+            ("［Ｌｉｖｅ］｜Ｔ３", "(Live)-T3"),
+        ] {
+            assert_eq!(
+                display_text(tag).iter().collect::<String>(),
+                expected,
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
     fn playback_combines_new_mappings_with_the_packet_encoder() {
         let mut rom = Machine::boot();
         for (tag, expected) in [
+            ("Theo - t3\u{2024}gg", " Theo - t3.gg"),
+            ("[Live] | {Mix}", " (Live) - (Mix)"),
+            ("\\ ^ ` ~", " / ' ' -"),
+            ("ÄÖÅÜ äöåü é", " ÄÖÅÜ äöåü é"),
             ("„L’été…“ — Björk", " \"L'été...\" - Björk"),
             ("♪♫♬ 🎵 東京 Ω", " ??? ? ?? ?"),
         ] {
