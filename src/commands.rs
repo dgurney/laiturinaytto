@@ -22,7 +22,7 @@ pub const HELP: &str = r#"Laiturinäyttö • Helsinki metro
   laiturinaytto --probe          Trace stdin in simulated time, without a window
   laiturinaytto --live           Kontula, platform 2 · HSL westbound service
   laiturinaytto --live-two       Kontula, platform 2 · next two departures
-  laiturinaytto --mpris          Now playing from the Linux desktop
+  laiturinaytto --mpris [PLAYER] Now playing from Linux, e.g. --mpris audacious
   laiturinaytto --demo [FILE]    Play sooda's demo from a local ZIP, HEX, or BIN
   laiturinaytto --export-audio DIRECTORY
 
@@ -31,7 +31,7 @@ Space pauses departures, N advances, A announces, B blanks, F11 toggles fullscre
 
 --stdin accepts one command per line
   live, live-two, loop             HSL bilingual, next two departures, or manual loop
-  mpris                            Follow the active MPRIS player (Linux)
+  mpris [PLAYER]                   Follow a Linux player by name or omit for automatic
   show NUMBER [MIN:SEC [TRAIN]]    EEPROM message, optional duration and symbol 0–6
   text Top|Bottom                  Write two lines in the ROM font
   scroll Top|Bottom                Scroll arbitrary text
@@ -59,7 +59,7 @@ Command-line sessions do not overwrite saved controls."#;
 pub enum Command {
     Live(Layout),
     #[cfg(target_os = "linux")]
-    Mpris,
+    Mpris(Option<String>),
     Loop,
     Demo(Option<std::path::PathBuf>),
     Show(u8, Option<(u8, u8)>, Option<u8>),
@@ -130,7 +130,14 @@ pub fn parse(input: &str) -> Result<Command, String> {
         "live" if value.is_empty() => Command::Live(Layout::Bilingual),
         "live-two" if value.is_empty() => Command::Live(Layout::TwoDepartures),
         #[cfg(target_os = "linux")]
-        "mpris" if value.is_empty() => Command::Mpris,
+        "mpris" if value.is_empty() => Command::Mpris(None),
+        #[cfg(target_os = "linux")]
+        "mpris" => {
+            let prefix = crate::music::PREFIX;
+            let name = value.strip_prefix(prefix).unwrap_or(value);
+            dbus::strings::BusName::new(format!("{prefix}{name}")).map_err(|_| bad())?;
+            Command::Mpris(Some(name.into()))
+        }
         #[cfg(not(target_os = "linux"))]
         "mpris" => return Err("MPRIS requires Linux".into()),
         "loop" if value.is_empty() => Command::Loop,
@@ -310,7 +317,17 @@ mod tests {
             Ok(Command::Live(Layout::TwoDepartures))
         ));
         #[cfg(target_os = "linux")]
-        assert!(matches!(parse("mpris"), Ok(Command::Mpris)));
+        {
+            assert!(matches!(parse("mpris"), Ok(Command::Mpris(None))));
+            for cmd in [
+                "mpris vlc.instance42",
+                "mpris org.mpris.MediaPlayer2.vlc.instance42",
+            ] {
+                assert!(
+                    matches!(parse(cmd), Ok(Command::Mpris(Some(name))) if name == "vlc.instance42")
+                );
+            }
+        }
         assert!(matches!(parse("loop"), Ok(Command::Loop)));
         assert!(matches!(parse("demo"), Ok(Command::Demo(None))));
         assert!(
@@ -325,7 +342,7 @@ mod tests {
             Ok(Command::Say(Phrase { message: 20, .. }))
         ));
         for cmd in [
-            "mpris extra",
+            "mpris two players",
             "show 27",
             "show 09",
             "show 1 4:60",

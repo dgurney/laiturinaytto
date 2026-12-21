@@ -54,6 +54,8 @@ struct App {
     face: Face,
     appearance: Appearance,
     platform: Platform,
+    #[cfg(target_os = "linux")]
+    mpris_player: Option<String>,
     draft: Custom,
     clock: Clock,
     demo: Option<demo::Player>,
@@ -79,6 +81,8 @@ impl App {
     fn new(settings: Settings, persist: bool, input: Option<Receiver<Command>>) -> Self {
         Self {
             platform: Platform::new(settings.schedule),
+            #[cfg(target_os = "linux")]
+            mpris_player: None,
             appearance: settings.appearance,
             face: Face::default(),
             draft: settings.draft,
@@ -186,9 +190,12 @@ impl App {
                 self.show_service();
             }
             #[cfg(target_os = "linux")]
-            Command::Mpris => {
-                if !matches!(self.platform.source, Source::Mpris(_)) {
-                    self.platform.source = Source::Mpris(Box::new(music::Music::new()));
+            Command::Mpris(player) => {
+                self.mpris_player = player.clone();
+                if let Source::Mpris(music) = &mut self.platform.source {
+                    music.select(player);
+                } else {
+                    self.platform.source = Source::Mpris(Box::new(music::Music::new(player)));
                 }
                 self.show_service();
             }
@@ -565,8 +572,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "--stdin" => stdin = true,
-            "--live" | "--live-two" | "--mpris" | "--read" | "--diagnostics" => {
+            "--live" | "--live-two" | "--read" | "--diagnostics" => {
                 queue.push(commands::parse(&arg[2..])?)
+            }
+            "--mpris" => {
+                let name = args.next_if(|s| !s.starts_with('-')).unwrap_or_default();
+                queue.push(commands::parse(&format!("mpris {name}"))?);
             }
             "--demo" => {
                 let path = args.next_if(|s| !s.starts_with('-')).map(PathBuf::from);

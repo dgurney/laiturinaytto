@@ -29,6 +29,13 @@ fn seconds(properties: &PropMap, key: &str) -> Option<f64> {
 }
 
 impl Track {
+    fn idle(status: impl Into<String>) -> Self {
+        Self {
+            status: status.into(),
+            ..Self::default()
+        }
+    }
+
     fn read(player: &str, properties: &PropMap) -> Option<Self> {
         let state = prop_cast::<String>(properties, "PlaybackStatus")?;
         let rate = match state.as_str() {
@@ -64,31 +71,67 @@ impl Track {
     }
 }
 
-fn current(bus: &Connection) -> Result<Track, dbus::Error> {
-    const PREFIX: &str = "org.mpris.MediaPlayer2.";
-    const TIMEOUT: Duration = Duration::from_millis(500);
+pub const PREFIX: &str = "org.mpris.MediaPlayer2.";
+const TIMEOUT: Duration = Duration::from_millis(500);
+
+fn read_bus(
+    bus: &Connection,
+    selected: Option<&str>,
+    previous: &mut Option<String>,
+) -> Result<(Vec<String>, Track), dbus::Error> {
     let daemon = bus.with_proxy("org.freedesktop.DBus", "/org/freedesktop/DBus", TIMEOUT);
-    let (mut names,): (Vec<String>,) =
-        daemon.method_call("org.freedesktop.DBus", "ListNames", ())?;
-    names.retain(|name| name.starts_with(PREFIX));
-    names.sort_unstable();
+    let (names,): (Vec<String>,) = daemon.method_call("org.freedesktop.DBus", "ListNames", ())?;
+    let mut players: Vec<_> = names
+        .iter()
+        .filter_map(|name| name.strip_prefix(PREFIX).map(str::to_owned))
+        .collect();
+    players.sort_unstable();
+    let track = current(&players, selected, previous, |name| {
+        let player = bus.with_proxy(
+            format!("{PREFIX}{name}"),
+            "/org/mpris/MediaPlayer2",
+            TIMEOUT,
+        );
+        let props = player.get_all("org.mpris.MediaPlayer2.Player").ok()?;
+        Track::read(name, &props)
+    });
+    Ok((players, track))
+}
+
+fn current(
+    players: &[String],
+    selected: Option<&str>,
+    previous: &mut Option<String>,
+    mut read: impl FnMut(&str) -> Option<Track>,
+) -> Track {
+    // Keep the current player first when several apps have the same playback state.
+    let mut candidates: Vec<_> = players
+        .iter()
+        .filter(|name| selected.is_none_or(|chosen| chosen == name.as_str()))
+        .collect();
+    candidates.sort_by_key(|name| Some(*name) != previous.as_ref());
     let mut paused = None;
-    for name in names {
-        let player = bus.with_proxy(&name, "/org/mpris/MediaPlayer2", TIMEOUT);
-        let Ok(props) = player.get_all("org.mpris.MediaPlayer2.Player") else {
-            continue;
-        };
-        if let Some(track) = Track::read(&name[PREFIX.len()..], &props) {
+    for &name in &candidates {
+        if let Some(track) = read(name) {
             if track.rate != 0. {
-                return Ok(track);
+                *previous = Some(name.clone());
+                return track;
             }
-            paused.get_or_insert(track);
+            paused.get_or_insert((name, track));
         }
     }
-    Ok(paused.unwrap_or_else(|| Track {
-        status: "Waiting for an MPRIS player to start playback".into(),
-        ..Track::default()
-    }))
+    if let Some((name, track)) = paused {
+        *previous = Some(name.clone());
+        return track;
+    }
+    *previous = None;
+    match selected {
+        Some(name) if candidates.is_empty() => {
+            Track::idle(format!("Waiting for {name} to connect"))
+        }
+        Some(name) => Track::idle(format!("Waiting for {name} to start playback")),
+        None => Track::idle("Waiting for an MPRIS player to start playback"),
+    }
 }
 
 struct Sample {
@@ -96,32 +139,53 @@ struct Sample {
     at: Instant,
 }
 
-fn listen() -> Arc<Mutex<Option<Sample>>> {
-    let latest = Arc::new(Mutex::new(None));
-    let receiver = Arc::downgrade(&latest);
+#[derive(Default)]
+struct Feed {
+    selected: Option<String>,
+    players: Vec<String>,
+    latest: Option<Sample>,
+}
+
+fn listen(selected: Option<String>) -> Arc<Mutex<Feed>> {
+    let feed = Arc::new(Mutex::new(Feed {
+        selected,
+        ..Feed::default()
+    }));
+    let receiver = Arc::downgrade(&feed);
     thread::spawn(move || {
         let mut connection = Connection::new_session();
+        let mut previous = None;
         while let Some(slot) = receiver.upgrade() {
+            let selected = slot.lock().unwrap().selected.clone();
             let result = match &connection {
-                Ok(bus) => current(bus).map_err(|e| e.to_string()),
+                Ok(bus) => {
+                    read_bus(bus, selected.as_deref(), &mut previous).map_err(|e| e.to_string())
+                }
                 Err(error) => Err(error.to_string()),
             };
-            let track = result.unwrap_or_else(|error| {
+            let (names, track) = result.unwrap_or_else(|error| {
                 connection = Connection::new_session();
-                Track {
-                    status: format!("Cannot read the session bus · {error} · retrying"),
-                    ..Track::default()
+                (
+                    vec![],
+                    Track::idle(format!("Cannot read the session bus · {error} · retrying")),
+                )
+            });
+            {
+                let mut feed = slot.lock().unwrap();
+                feed.players = names;
+                if feed.selected != selected {
+                    continue;
                 }
-            });
-            *slot.lock().unwrap() = Some(Sample {
-                track,
-                at: Instant::now(),
-            });
+                feed.latest = Some(Sample {
+                    track,
+                    at: Instant::now(),
+                });
+            }
             drop(slot);
             thread::sleep(Duration::from_millis(500));
         }
     });
-    latest
+    feed
 }
 
 const STEP: usize = 3;
@@ -268,7 +332,7 @@ fn panel(seconds: Option<u64>) -> String {
 
 pub struct Music {
     pub link: Machine,
-    latest: Arc<Mutex<Option<Sample>>>,
+    feed: Arc<Mutex<Feed>>,
     sample: Sample,
     rows: [Scroll; 2],
     sent: [String; 2],
@@ -277,19 +341,16 @@ pub struct Music {
 }
 
 impl Music {
-    pub fn new() -> Self {
-        Self::with_feed(listen())
+    pub fn new(selected: Option<String>) -> Self {
+        Self::with_feed(listen(selected))
     }
 
-    fn with_feed(latest: Arc<Mutex<Option<Sample>>>) -> Self {
+    fn with_feed(feed: Arc<Mutex<Feed>>) -> Self {
         Self {
             link: Machine::boot(),
-            latest,
+            feed,
             sample: Sample {
-                track: Track {
-                    status: "Looking for MPRIS players…".into(),
-                    ..Track::default()
-                },
+                track: Track::idle("Looking for MPRIS players…"),
                 at: Instant::now(),
             },
             rows: Default::default(),
@@ -299,12 +360,24 @@ impl Music {
         }
     }
 
+    pub fn players(&self) -> Vec<String> {
+        self.feed.lock().unwrap().players.clone()
+    }
+
+    pub fn select(&mut self, selected: Option<String>) {
+        let mut feed = self.feed.lock().unwrap();
+        if selected != feed.selected {
+            feed.selected = selected;
+            feed.latest = None;
+        }
+    }
+
     pub fn status(&self) -> &str {
         &self.sample.track.status
     }
 
     pub fn poll(&mut self) {
-        let latest = self.latest.lock().unwrap().take();
+        let latest = self.feed.lock().unwrap().latest.take();
         if let Some(sample) = latest {
             if sample.track.lines != self.sample.track.lines {
                 self.rows = sample.track.lines.each_ref().map(|line| Scroll::new(line));
@@ -377,8 +450,80 @@ mod tests {
     use super::*;
     use dbus::arg::{RefArg, Variant};
 
+    fn feed(latest: Option<Sample>) -> Arc<Mutex<Feed>> {
+        Arc::new(Mutex::new(Feed {
+            latest,
+            ..Feed::default()
+        }))
+    }
+
     fn property(value: impl RefArg + 'static) -> Variant<Box<dyn RefArg>> {
         Variant(Box::new(value))
+    }
+
+    #[test]
+    fn automatic_prefers_playing_and_keeps_the_current_player_on_ties() {
+        let players = ["audacious".into(), "vlc".into()];
+        let mut previous = None;
+        let mut choose = |playing: &[&str]| {
+            current(&players, None, &mut previous, |name| {
+                Some(Track {
+                    lines: [name.into(), String::new()],
+                    rate: if playing.contains(&name) { 1. } else { 0. },
+                    ..Track::default()
+                })
+            })
+            .lines
+        };
+        assert_eq!(choose(&["vlc"])[0], "vlc");
+        assert_eq!(choose(&["audacious", "vlc"])[0], "vlc");
+        assert_eq!(choose(&[])[0], "vlc");
+        assert_eq!(choose(&["audacious"])[0], "audacious");
+        assert_eq!(choose(&["audacious", "vlc"])[0], "audacious");
+    }
+
+    #[test]
+    fn returning_to_automatic_keeps_a_playing_selection_until_it_disappears() {
+        let players = ["audacious".into(), "vlc".into()];
+        let mut previous = None;
+        let mut choose = |names: &[String], selected| {
+            current(names, selected, &mut previous, |name| {
+                Some(Track {
+                    status: name.into(),
+                    rate: 1.,
+                    ..Track::default()
+                })
+            })
+            .status
+        };
+        assert_eq!(choose(&players, None), "audacious");
+        assert_eq!(choose(&players, Some("vlc")), "vlc");
+        assert_eq!(choose(&players, None), "vlc");
+        assert_eq!(choose(&players[..1], None), "audacious");
+    }
+
+    #[test]
+    fn explicit_choice_only_reads_the_named_instance_and_waits_for_its_return() {
+        let players = ["vlc.instance1".into(), "vlc.instance2".into()];
+        let selected = Some("vlc.instance2");
+        let mut previous = None;
+        let mut paused = |players: &[String]| {
+            current(players, selected, &mut previous, |name| {
+                assert_eq!(name, "vlc.instance2");
+                Some(Track {
+                    lines: ["Night Train".into(), "Artist".into()],
+                    ..Track::default()
+                })
+            })
+        };
+        assert_eq!(paused(&players).lines[0], "Night Train");
+        let missing = paused(&players[..1]);
+        assert!(missing.lines.iter().all(String::is_empty));
+        assert!(missing.status.contains("vlc.instance2"));
+        assert_eq!(paused(&players).lines[0], "Night Train");
+        let stopped = current(&players, selected, &mut previous, |_| None);
+        assert!(stopped.lines.iter().all(String::is_empty));
+        assert!(stopped.status.contains("vlc.instance2"));
     }
 
     #[test]
@@ -413,14 +558,14 @@ mod tests {
 
     #[test]
     fn playback_uses_base_letters_for_unsupported_accents() {
-        let latest = Arc::new(Mutex::new(Some(Sample {
+        let source = feed(Some(Sample {
             track: Track {
                 lines: ["Oxygène".into(), "Équinoxe".into()],
                 ..Track::default()
             },
             at: Instant::now(),
-        })));
-        let mut music = Music::with_feed(latest);
+        }));
+        let mut music = Music::with_feed(source);
         music.advance(0.);
         music.advance(2.);
         music.advance(2.);
@@ -546,7 +691,7 @@ mod tests {
 
     #[test]
     fn fitting_metadata_stays_still_past_the_scroll_delay() {
-        let latest = Arc::new(Mutex::new(Some(Sample {
+        let source = feed(Some(Sample {
             track: Track {
                 lines: [
                     "Hope There’s Someone".into(),
@@ -555,8 +700,8 @@ mod tests {
                 ..Track::default()
             },
             at: Instant::now(),
-        })));
-        let mut music = Music::with_feed(latest);
+        }));
+        let mut music = Music::with_feed(source);
         let mut rom = Machine::boot();
         let lines = [
             rom.text(0, " Hope There’s Someone", '0', 'l'),
@@ -603,14 +748,14 @@ mod tests {
 
     #[test]
     fn scroll_updates_only_the_long_row_without_a_time_source() {
-        let latest = Arc::new(Mutex::new(Some(Sample {
+        let source = feed(Some(Sample {
             track: Track {
                 lines: ["Signals from outer space tonight".into(), "Artist".into()],
                 ..Track::default()
             },
             at: Instant::now(),
-        })));
-        let mut music = Music::with_feed(latest);
+        }));
+        let mut music = Music::with_feed(source);
         let mut rom = Machine::boot();
         let first = rom.text(0, " Signals from outer space ", '0', 'l');
         let second = rom.text(0, " nals from outer space", '0', 'l');
@@ -631,14 +776,14 @@ mod tests {
 
     #[test]
     fn both_rows_scroll_without_starving_the_clock_or_skipping_a_step() {
-        let latest = Arc::new(Mutex::new(None));
-        let mut music = Music::with_feed(latest.clone());
+        let source = feed(None);
+        let mut music = Music::with_feed(source.clone());
         let mut starts = [0; 2];
         let mut changes = [0; 2];
         let mut last_time = 0;
         for tick in 0..=250 {
             if tick % 5 == 0 {
-                *latest.lock().unwrap() = Some(Sample {
+                source.lock().unwrap().latest = Some(Sample {
                     track: Track {
                         lines: [
                             "The long and winding road to Helsinki".into(),
@@ -667,7 +812,7 @@ mod tests {
         assert!(changes.iter().all(|&count| count >= 3));
         assert!(last_time >= 21);
 
-        *latest.lock().unwrap() = Some(Sample {
+        source.lock().unwrap().latest = Some(Sample {
             track: Track {
                 lines: ["New track".into(), "New artist".into()],
                 ..Track::default()
@@ -692,7 +837,7 @@ mod tests {
     fn waiting_for_the_modem_keeps_now_playing_available() {
         use crate::service::{Mode, Platform, Schedule, Source};
 
-        let music = Music::with_feed(Arc::new(Mutex::new(None)));
+        let music = Music::with_feed(feed(None));
         let mut platform = Platform::new(Schedule::default());
         platform.source = Source::Mpris(Box::new(music));
         platform.wait_for_modem();
@@ -705,15 +850,15 @@ mod tests {
 
     #[test]
     fn stays_blank_across_long_gaps_until_playback_starts() {
-        let latest = Arc::new(Mutex::new(None));
-        let mut music = Music::with_feed(latest.clone());
+        let source = feed(None);
+        let mut music = Music::with_feed(source.clone());
         for dt in [165., 3600., 86_400.] {
             music.advance(dt);
             assert_eq!(*music.link.display(), crate::machine::Display::default());
             assert!(!music.link.busy());
         }
 
-        *latest.lock().unwrap() = Some(Sample {
+        source.lock().unwrap().latest = Some(Sample {
             track: Track {
                 lines: ["New track".into(), "Artist".into()],
                 position: Some(0.),
@@ -739,10 +884,10 @@ mod tests {
 
     #[test]
     fn modem_latches_text_and_times_and_clears_on_stop() {
-        let latest = Arc::new(Mutex::new(None));
-        let mut music = Music::with_feed(latest.clone());
+        let source = feed(None);
+        let mut music = Music::with_feed(source.clone());
         let update = |track| {
-            *latest.lock().unwrap() = Some(Sample {
+            source.lock().unwrap().latest = Some(Sample {
                 track,
                 at: Instant::now(),
             })

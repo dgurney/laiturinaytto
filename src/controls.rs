@@ -331,11 +331,11 @@ impl App {
                 let music = matches!(self.platform.source, Source::Mpris(_));
                 if ui
                     .selectable_label(music, "Now playing")
-                    .on_hover_text("Follow the active MPRIS player on this desktop.")
+                    .on_hover_text("Show track details from an MPRIS player on this desktop.")
                     .clicked()
                     && !music
                 {
-                    self.execute(ui.ctx(), Command::Mpris);
+                    self.execute(ui.ctx(), Command::Mpris(self.mpris_player.clone()));
                 }
             }
             if self.platform.source.is_hsl() {
@@ -347,8 +347,28 @@ impl App {
             }
         });
         #[cfg(target_os = "linux")]
-        if let Source::Mpris(music) = &self.platform.source {
-            label(ui, music.status());
+        if let Source::Mpris(music) = &mut self.platform.source {
+            ui.horizontal(|ui| {
+                ui.label("Player");
+                ComboBox::from_id_salt("mpris_player")
+                    .width(220.)
+                    .truncate()
+                    .selected_text(self.mpris_player.as_deref().unwrap_or("Automatic"))
+                    .show_ui(ui, |ui| {
+                        let players = music.players();
+                        let mut selected = self.mpris_player.as_deref();
+                        ui.selectable_value(&mut selected, None, "Automatic")
+                            .on_hover_text("Prefer a playing app. Keep the current one on a tie.");
+                        for name in &players {
+                            ui.selectable_value(&mut selected, Some(name.as_str()), name);
+                        }
+                        if selected != self.mpris_player.as_deref() {
+                            self.mpris_player = selected.map(str::to_owned);
+                            music.select(self.mpris_player.clone());
+                        }
+                    });
+                label(ui, music.status());
+            });
             label(
                 ui,
                 "The minutes panel shows elapsed time above track length when available.",
