@@ -375,7 +375,7 @@ impl Machine {
         self.run_pending(u64::MAX);
     }
 
-    /// When the playlist is paused, finish the transfer without starting the countdown.
+    /// Run pending transfers without advancing the controller while idle.
     pub fn advance_pending(&mut self, dt: f64) {
         self.target += dt * CPU_HZ as f64;
         self.run_pending(self.target.round() as u64);

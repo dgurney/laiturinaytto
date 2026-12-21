@@ -321,7 +321,9 @@ impl Music {
     }
 
     pub fn advance(&mut self, dt: f64) {
-        self.link.advance(dt);
+        // Only run the ROM during transfers so its idle screen never replaces
+        // the track or a blank display. Scrolling still uses real time.
+        self.link.advance_pending(dt);
         for row in &mut self.rows {
             row.wait -= dt;
         }
@@ -330,15 +332,12 @@ impl Music {
             return;
         }
 
-        // A long gap can let the ROM recall Ruoholahti. Clear it before
-        // resending, including when a field is supposed to be empty.
-        let idle = self.link.elapsed();
         let track = &self.sample.track;
         let blank = track.lines.iter().all(String::is_empty)
             && track.position.is_none()
             && track.length.is_none();
         let was_blank = self.sent.iter().all(String::is_empty) && self.times == [None; 2];
-        if idle >= 180. || (blank && (!was_blank || idle >= 120.)) {
+        if blank && !was_blank {
             self.link.transmit(Packet::parse("0200400N").unwrap());
             self.sent = Default::default();
             self.times = [None; 2];
@@ -347,7 +346,7 @@ impl Music {
 
         // New metadata takes priority over scrolling the previous track.
         for row in 0..2 {
-            if self.rows[row].visible != self.sent[row] || idle >= 120. {
+            if self.rows[row].visible != self.sent[row] {
                 self.rows[row].wait = HOLD;
                 self.send_row(row);
                 return;
@@ -690,6 +689,40 @@ mod tests {
     }
 
     #[test]
+    fn stays_blank_across_long_gaps_until_playback_starts() {
+        let latest = Arc::new(Mutex::new(None));
+        let mut music = Music::with_feed(latest.clone());
+        for dt in [165., 3600., 86_400.] {
+            music.advance(dt);
+            assert_eq!(*music.link.display(), crate::machine::Display::default());
+            assert!(!music.link.busy());
+        }
+
+        *latest.lock().unwrap() = Some(Sample {
+            track: Track {
+                lines: ["New track".into(), "Artist".into()],
+                position: Some(0.),
+                rate: 1.,
+                ..Track::default()
+            },
+            at: Instant::now(),
+        });
+        music.advance(0.);
+        for _ in 0..3 {
+            music.advance(2.);
+        }
+        let mut rom = Machine::boot();
+        assert_eq!(
+            music.link.display().lines,
+            [
+                rom.text(0, " New track", '0', 'l'),
+                rom.text(1, " Artist", '0', 'l'),
+            ]
+        );
+        assert_ne!(music.link.display().info, [0; 48]);
+    }
+
+    #[test]
     fn modem_latches_text_and_times_and_clears_on_stop() {
         let latest = Arc::new(Mutex::new(None));
         let mut music = Music::with_feed(latest.clone());
@@ -729,11 +762,11 @@ mod tests {
             music.advance(1.);
             assert_eq!(music.link.display(), &frame);
         }
-        music.advance(190.);
-        for _ in 0..4 {
-            music.advance(2.);
+        for dt in [165., 190., 86_400.] {
+            music.advance(dt);
+            assert_eq!(music.link.display(), &frame);
+            assert!(!music.link.busy());
         }
-        assert_eq!(music.link.display(), &frame);
         update(paused(Some(90.)));
         music.advance(0.);
         update(paused(Some(120.)));
@@ -753,7 +786,9 @@ mod tests {
         assert_eq!(music.link.display().info[24..], length[..24]);
         update(Track::default());
         music.advance(0.);
-        music.advance(2.);
+        // The gap starts while the clear command is still in flight.
+        music.advance(3600.);
         assert_eq!(*music.link.display(), crate::machine::Display::default());
+        assert!(!music.link.busy());
     }
 }

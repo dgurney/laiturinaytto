@@ -486,7 +486,9 @@ impl Platform {
                 match &self.source {
                     Source::Hsl(live) => return live.station.wake_after(),
                     #[cfg(target_os = "linux")]
-                    Source::Mpris(music) => return music.link.wake_after(),
+                    Source::Mpris(music) => {
+                        return if music.link.busy() { 0. } else { f64::INFINITY };
+                    }
                     Source::Loop => {}
                 }
                 if self.schedule.paused && !self.flashing() && !self.machine.busy() {
