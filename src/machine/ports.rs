@@ -82,10 +82,23 @@ impl<const BYTE: u64> Uart<BYTE> {
     }
 }
 
+const ACK0: &[u8] = &[0x7f, 0x7f, 0x10, b'0', 0x7f, 0x7f];
+const ACK1: &[u8] = &[0x7f, 0x7f, 0x10, b'1', 0x7f, 0x7f];
+const NAK: &[u8] = &[0x7f, 0x7f, 0x15, 0x7f, 0x7f];
+const EOT: u8 = 4;
+
+#[derive(Clone, Default)]
+enum Transfer {
+    #[default]
+    Idle,
+    Enquiry(Packet),
+    Writing(Vec<u8>),
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Modem {
     uart: Uart<MODEM_BYTE>,
-    request: Option<Packet>,
+    transfer: Transfer,
     ack_deadline: Option<u64>,
     response: Vec<u8>,
     pub replies: VecDeque<Result<Vec<u8>, &'static str>>,
@@ -101,26 +114,38 @@ impl Modem {
         // inside two periods, but the first count can come just after STX.
         self.ack_deadline =
             matches!(packet, Packet::Write(_)).then_some(now + 7 * 205 * TIMER_CLOCK / 3);
-        self.request = Some(packet);
+        self.transfer = Transfer::Enquiry(packet);
         self.response.clear();
         self.uart.receive(now, [address[0], address[1], 5]); // ENQ
     }
 
+    fn end_write(&mut self) {
+        if matches!(self.transfer, Transfer::Writing(_)) {
+            self.transfer = Transfer::Idle;
+            self.ack_deadline = None;
+        }
+    }
+
     pub fn finished(&mut self, now: u64) -> bool {
         if !self.uart.rx.is_empty() {
+            // An embedded EOT can return the ROM to address polling mid-frame.
+            // Let the rest of the bytes arrive without repeating the write.
+            self.end_write();
             return false;
         }
-        // A redraw can drain the ENQ via IN 10 at 413Dh. A cancelled
-        // frame also comes back here with its request still pending.
-        if let Some(packet) = self.request.take() {
-            self.start(packet, now);
-            return false;
-        }
-        true
+        let retry = match std::mem::take(&mut self.transfer) {
+            Transfer::Idle => return true,
+            // A redraw can drain the ENQ via IN 10 at 413Dh.
+            Transfer::Enquiry(packet) => packet,
+            // The ROM timed out before ACK 1.
+            Transfer::Writing(body) => Packet::Write(body),
+        };
+        self.start(retry, now);
+        false
     }
 
     pub fn read(&mut self, now: u64) -> Option<u8> {
-        self.uart.read(now)
+        self.uart.read(now).map(|byte| byte & 0x7f)
     }
 
     pub fn status(&mut self, now: u64) -> u8 {
@@ -128,7 +153,7 @@ impl Modem {
             // After two terminal counts the ROM abandons a long frame and
             // waits for a new STX. Cancel with EOT before retrying.
             self.ack_deadline = None;
-            self.uart.receive(now, [4]);
+            self.uart.receive(now, [EOT]);
         }
         self.uart.status(now)
     }
@@ -136,22 +161,21 @@ impl Modem {
     pub fn write(&mut self, byte: u8, now: u64) {
         let end = now + MODEM_BYTE;
         self.uart.tx_empty = end;
-        self.response.push(byte);
-        match self.response.as_slice() {
-            b"\x7f\x7f\x100\x7f\x7f" => {
-                let Some(Packet::Write(body)) = &self.request else {
-                    unreachable!()
-                };
+        self.response.push(byte & 0x7f);
+        match (&mut self.transfer, self.response.as_slice()) {
+            (Transfer::Enquiry(Packet::Write(body)), ACK0) => {
                 let bcc = checksum(body);
                 self.uart.receive(
                     end,
                     [2].into_iter().chain(body.iter().copied()).chain([3, bcc]),
                 );
+                self.transfer = Transfer::Writing(std::mem::take(body));
             }
-            b"\x7f\x7f\x101\x7f\x7f" => {
-                self.request = None;
-                self.ack_deadline = None;
-                self.uart.receive(end, [4]); // EOT
+            (_, ACK0 | ACK1 | NAK) => {
+                // EOT completes ACK 1 or cancels the wait for STX after
+                // a rejected frame or an unsolicited ACK 0.
+                self.end_write();
+                self.uart.receive(end, [EOT]);
             }
             _ => return,
         }
@@ -160,7 +184,14 @@ impl Modem {
 
     /// The ROM has finished shifting its reply and is waiting for DLE 1.
     pub fn acknowledge(&mut self) {
-        self.request = None;
+        if !matches!(self.transfer, Transfer::Enquiry(Packet::Read)) {
+            // A stray read enquiry must not supply the next caller's reply.
+            self.end_write();
+            self.uart.receive(self.uart.tx_empty, [EOT]);
+            self.response.clear();
+            return;
+        }
+        self.transfer = Transfer::Idle;
         let reply = match self.response.as_slice() {
             [0x7f, 0x7f, 2, body @ .., 3, bcc, 0x7f, 0x7f] if checksum(body) == *bcc => {
                 self.uart.receive(self.uart.tx_empty, [0x10, b'1']);
@@ -168,7 +199,7 @@ impl Modem {
             }
             _ => {
                 // In particular, the sender treats a BCC of 17h as an end marker.
-                self.uart.receive(self.uart.tx_empty, [4]);
+                self.uart.receive(self.uart.tx_empty, [EOT]);
                 Err("Incomplete or corrupt modem reply")
             }
         };

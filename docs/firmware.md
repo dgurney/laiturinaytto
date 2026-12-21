@@ -347,10 +347,13 @@ controller  7F 7F 04 7F 7F
 | --- | --- |
 | `05` | Enquiry (ENQ) |
 | `10 30` / `10 31` | Acknowledgements ACK 0 and ACK 1 |
+| `15` | Negative acknowledgement (NAK) |
 | `02` / `03` | Start and end of text (STX and ETX) |
 | `<BCC>` | Block check character. XOR the body bytes and `03`, excluding STX |
 | `04` | End of transmission (EOT) |
 | `7F 7F` | Padding. The emulator waits for both bytes before changing direction |
+
+On a bad checksum or a receive buffer filled before ETX, the controller sends NAK and waits for another STX (`0A41–0A4F`). The simulated station sends EOT to cancel the rejected write. It also sends EOT if the controller answers an enquiry embedded in a raw frame. Only an explicit `read` queues a reply.
 
 The routine at `0579–059A` reads the address switches on port `41`. Bits 6–4 give the first character (`'0' + 0…7`). Bits 3–1 give the second, `30h | (switches & 0Eh)`. The even read characters are `0 2 4 6 8 : < >`. Set the low bit for a write. Bit 0 of the switches enables incoming BCC checks. Bit 7 selects diagnostics.
 

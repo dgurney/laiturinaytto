@@ -104,6 +104,54 @@ fn read_bcc_can_be_etx_but_the_transmitter_stops_at_etb() {
 }
 
 #[test]
+fn station_recovers_from_an_enquiry_inside_a_raw_write() {
+    for enquiry in [b"01\x05", b"00\x05"] {
+        let mut body = b"12000blS\x03\x6d".to_vec(); // Early ETX and matching BCC.
+        body.extend_from_slice(&[0; 14]); // Let the ROM finish ACK 1 before EOT.
+        body.push(4);
+        body.extend_from_slice(enquiry);
+        let mut sign = Machine::boot();
+        sign.transmit(Packet::Write(body));
+        sign.advance_pending(2.);
+        assert!(!sign.busy());
+        assert_eq!(sign.take_reply(), None);
+        assert_eq!(read(&mut sign), b"12004F0F0"); // The ROM accepted the short S.
+        check_next_transfer(&mut sign);
+    }
+}
+
+#[test]
+fn aborted_and_rejected_frames_do_not_repeat_forever() {
+    for body in [
+        b"12000blS\x04".as_slice(), // Aborted by EOT.
+        b"12000blS\x0401\x05",      // Aborted, then another write enquiry.
+        b"12000blS\x03\x00",        // NAK for a bad BCC.
+    ] {
+        let mut sign = Machine::boot();
+        sign.transmit(Packet::Write(body.to_vec()));
+        check_next_transfer(&mut sign);
+    }
+}
+
+fn check_next_transfer(sign: &mut Machine) {
+    sign.transmit(Packet::parse("12000blTOK").unwrap());
+    sign.transmit(Packet::Read);
+    sign.advance_pending(4.);
+    assert!(!sign.busy());
+    assert_eq!(sign.take_reply(), Some(Ok(b"12000blLOK".to_vec())));
+    assert_eq!(sign.take_reply(), None);
+}
+
+#[test]
+fn station_link_carries_seven_bits_including_the_checksum() {
+    let mut sign = Machine::boot();
+    sign.transmit(Packet::Write(b"12000blT\xc1".to_vec()));
+    sign.advance_pending(2.);
+    assert!(!sign.busy());
+    assert_eq!(read(&mut sign), b"12000blLA");
+}
+
+#[test]
 fn a_blink_during_enquiry_does_not_lose_the_session() {
     let mut sign = Machine::with_speech();
     write(&mut sign, "0200400E02162323MM30");
