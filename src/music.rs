@@ -518,6 +518,23 @@ mod tests {
     }
 
     #[test]
+    fn scroll_measures_accent_spacing() {
+        // Without the spacing controls the ROM would fit 20 letters in the first window.
+        let mut row = Scroll::new(&"é.".repeat(13));
+        for (start, end) in [(0, 18), (3, 22), (6, 24), (9, 26)] {
+            assert_eq!((row.start, row.end), (start, end));
+            let Packet::Write(body) = Packet::text(0, &row.visible, '0', 'l') else {
+                unreachable!()
+            };
+            // One margin, then one gap between each pair, even past byte 32.
+            assert_eq!(body.len() - 8, 2 * (end - start));
+            assert_eq!(body.last(), Some(&b'.'));
+            row.step();
+        }
+        assert_eq!(row.start, 0);
+    }
+
+    #[test]
     fn scroll_measures_expanded_letters_and_punctuation() {
         let mut row = Scroll::new(&format!("{}Æ…", "W".repeat(18)));
         assert!(row.end < row.text.len());

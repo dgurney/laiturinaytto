@@ -1,13 +1,8 @@
 //! Fit artwork and evenly spaced scrolling text to the ROM's T renderer.
-use super::{Display, PROGRAM, Packet};
+use super::{Display, Packet, glyph};
 
 // Stay below the first receive timeout, even at a bad timer phase.
 const BUDGET: usize = 72;
-
-fn glyph(byte: u8) -> &'static [u8] {
-    let at = 0x6800 + 24 * usize::from(byte);
-    &PROGRAM[at..at + 24]
-}
 
 /// Pad each of four letters to a six-column pitch. A tab finishes the module.
 fn tile(bytes: &[u8], spaced: bool, out: &mut Vec<u8>) -> Option<()> {

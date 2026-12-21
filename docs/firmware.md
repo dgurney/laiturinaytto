@@ -154,6 +154,14 @@ printf 'packet 120000lT#\x1a#\n' | "$sign" --probe
 
 The receiver masks station characters to seven bits. In raw packets, `[ \ ] ^ { | } ~` stand for `Ä Ö Å Ü ä ö å ü` respectively, and a backtick (`60`) gives `é`. The text editor maps these automatically. Only the internal `E` path can use train glyphs `B5–B8`.
 
+The ROM gives `é` the same outer columns as `e` but different spacing masks (`001` on both sides instead of `110`). For proportional text, the app inserts EM or SUB where needed to match the spacing of `e`. In font `s` it can only add a gap. Fixed cells need no correction. Raw packets keep the spacing you supply.
+
+Compare the original and corrected versions of Cécile Corbel on the two rows.
+
+```sh
+printf 'packet 120000lT C\x60cile Corbel\npacket 220000lT C\x60\x19cile Corbel\n' | "$sign" --probe
+```
+
 ### Positioning a single column
 
 In font `s`, send `x / 24` tabs, `x % 4` SUBs, and `(x % 24) / 4` spaces in that order, using integer division. Add `.` for a dot or `I` for a tall mark. This works at every column from 0 to 95.

@@ -477,6 +477,11 @@ pub fn messages() -> Vec<Message> {
         .collect()
 }
 
+fn glyph(byte: u8) -> &'static [u8] {
+    let at = 0x6800 + 24 * usize::from(byte);
+    &PROGRAM[at..at + 24]
+}
+
 fn encode(c: char) -> u8 {
     match c {
         'Ü' => b'^',
@@ -498,6 +503,50 @@ fn encode(c: char) -> u8 {
     }
 }
 
+// SKANDI gives é the same outer columns as e but different spacing masks.
+fn accent_spacing(a: u8, b: u8, font: char) -> Option<u8> {
+    if a < b' ' || b < b' ' || (a != b'`' && b != b'`') {
+        return None;
+    }
+    let gap = |a, b| (glyph(a)[1] >> 3) & glyph(b)[1] & 7 != 0;
+    let base = |c| if c == b'`' { b'e' } else { c };
+    match (gap(a, b), gap(base(a), base(b))) {
+        (false, true) => Some(0x19),
+        // In the spaced font SUB advances a column instead of closing the gap.
+        (true, false) if font != 's' => Some(0x1a),
+        _ => None,
+    }
+}
+
+fn spaced_line(plain: &[u8], font: char, align: char) -> Option<(Vec<u8>, TextLayout)> {
+    if font == 'b' || !plain.contains(&b'`') {
+        return None;
+    }
+    let mut spaced = vec![plain[0]];
+    for &[a, b] in plain.array_windows() {
+        spaced.extend(accent_spacing(a, b, font));
+        spaced.push(b);
+    }
+    if spaced.len() == plain.len() {
+        return None;
+    }
+    // The automatic fallback draws each control byte as an empty fixed cell.
+    let layout = Machine::layout(&spaced, font, align);
+    (layout != TextLayout::Fixed).then_some((spaced, layout))
+}
+
+fn encode_line(text: &str, font: char, align: char) -> Vec<u8> {
+    let plain: Vec<_> = text.chars().take(Packet::TEXT_LIMIT).map(encode).collect();
+    spaced_line(&plain, font, align).map_or(plain, |(bytes, _)| bytes)
+}
+
+#[derive(PartialEq)]
+enum TextLayout {
+    Complete,
+    Clipped,
+    Fixed,
+}
+
 impl Machine {
     #[cfg(test)]
     /// E selects the Finnish and Swedish EEPROM records and a pair of auxiliary modules.
@@ -506,15 +555,10 @@ impl Machine {
         self.display().clone()
     }
 
-    /// Try the controller's left-aligned automatic font without touching the live sign.
-    #[cfg(target_os = "linux")]
-    pub fn text_fits(text: &[char]) -> bool {
-        if text.len() > Packet::TEXT_LIMIT {
-            return false;
-        }
-        // Resume just before font selection, after the modem has delivered a T command.
+    // Resume after the modem has delivered a T command, before decoding its selectors.
+    fn layout(text: &[u8], font: char, align: char) -> TextLayout {
         static LAYOUT: OnceLock<Machine> = OnceLock::new();
-        const SELECT_FONT: u16 = 0x580a;
+        const SELECT_FONT: u16 = 0x0b68;
         const TEXT_BUFFER: usize = 0xbd0a;
         const END_OF_TEXT: u16 = 0x4a23;
         const DRAW_PROPORTIONAL: u16 = 0x58a6;
@@ -522,26 +566,41 @@ impl Machine {
         let mut sign = LAYOUT
             .get_or_init(|| {
                 let mut sign = Self::boot();
-                sign.transmit(Packet::text(0, "X", '0', 'l'));
+                sign.transmit(Packet::Write(b"120000lTX".to_vec()));
                 while sign.cpu.registers().pc != SELECT_FONT {
                     sign.step();
                 }
                 sign
             })
             .clone();
-        for (byte, &c) in sign.board.memory[TEXT_BUFFER..].iter_mut().zip(text) {
-            *byte = encode(c);
-        }
+        sign.board.memory[0xbc90] = font as u8;
+        sign.board.memory[0xbc91] = align as u8;
+        sign.board.memory[TEXT_BUFFER..TEXT_BUFFER + text.len()].copy_from_slice(text);
         sign.board.memory[TEXT_BUFFER + text.len()] = 0;
         loop {
             match sign.cpu.registers().pc {
-                END_OF_TEXT => return true,
+                END_OF_TEXT => return TextLayout::Complete,
                 // Drawing starts without reaching the terminator when the last module fills up.
-                DRAW_PROPORTIONAL => return false,
-                // The fallback font has five fixed cells per module.
-                DRAW_FIXED => return text.len() <= 20,
+                DRAW_PROPORTIONAL => return TextLayout::Clipped,
+                DRAW_FIXED => return TextLayout::Fixed,
                 _ => sign.step(),
             }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn text_fits(text: &[char]) -> bool {
+        if text.len() > Packet::TEXT_LIMIT {
+            return false;
+        }
+        let plain: Vec<_> = text.iter().copied().map(encode).collect();
+        if let Some((_, layout)) = spaced_line(&plain, '0', 'l') {
+            return layout == TextLayout::Complete;
+        }
+        match Self::layout(&plain, '0', 'l') {
+            TextLayout::Complete => true,
+            TextLayout::Clipped => false,
+            TextLayout::Fixed => plain.len() <= 20,
         }
     }
 
@@ -558,11 +617,12 @@ pub enum Packet {
 }
 
 impl Packet {
+    // 32 characters plus at most 31 spacing controls fit the 72-byte text budget.
     pub const TEXT_LIMIT: usize = 32;
 
     pub fn text(row: usize, text: &str, font: char, align: char) -> Self {
         let mut body = format!("{}2000{font}{align}T", row + 1).into_bytes();
-        body.extend(text.chars().take(Self::TEXT_LIMIT).map(encode));
+        body.extend(encode_line(text, font, align));
         Self::Write(body)
     }
 
@@ -622,7 +682,7 @@ impl Packet {
 
     pub fn record(number: u8, row: usize, text: &str) -> Self {
         let mut body = format!("{}B004{number:02}D", row + 1).into_bytes();
-        body.extend(text.chars().take(Self::TEXT_LIMIT).map(encode));
+        body.extend(encode_line(text, '0', 'l'));
         Self::Write(body)
     }
 

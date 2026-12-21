@@ -15,6 +15,59 @@ fn seconds(sign: &Machine) -> f64 {
 }
 
 #[test]
+fn accent_spacing_preserves_the_glyph_and_raw_packets() {
+    let mut sign = Machine::boot();
+    let plain = sign.text(1, " Cecile Corbel", '0', 'l');
+    let corrected = sign.text(1, " Cécile Corbel", '0', 'l');
+    let mut expected = plain;
+    expected[8] |= 0xb8; // Acute accent in the middle column of the first e.
+    assert_eq!(corrected, expected);
+    write(&mut sign, "220000lT C`cile Corbel");
+    assert_ne!(sign.display().lines[1], corrected);
+    write(&mut sign, "220000lT C`\x19cile Corbel");
+    assert_eq!(sign.display().lines[1], corrected);
+    sign.send(Packet::record(50, 1, " Cécile Corbel"));
+    assert_eq!(sign.departure(50, 0, 0).lines[1], corrected);
+}
+
+#[test]
+fn accent_spacing_matches_e_with_every_printable_neighbour() {
+    for font in ['0', 'n'] {
+        for neighbour in (' '..='~').chain(['█']) {
+            for pair in [format!("é{neighbour}"), format!("{neighbour}é")] {
+                let mut sign = Machine::boot();
+                let actual = sign.text(0, &pair, font, 'l');
+                let plain = sign.text(0, &pair.replace('é', "e"), font, 'l');
+                assert_eq!(
+                    actual.map(|word| word != 0),
+                    plain.map(|word| word != 0),
+                    "{font} {pair}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn accent_spacing_respects_the_selected_layout_and_explicit_controls() {
+    for (font, text, expected) in [
+        ('0', "céc", "c\x19`\x19c"),
+        ('n', "Café", "Caf\x1a`"),
+        ('s', "éc", "`\x19c"),
+        ('s', "fé", "f`"),
+        ('b', "céc", "c`c"),
+        ('0', "éé", "``"),
+        ('0', "é\x1ac\té\x19T", "`\x1ac\t`\x19T"),
+        ('0', "écmmmmmmmmmmmmmmmmmm", "`cmmmmmmmmmmmmmmmmmm"),
+    ] {
+        let Packet::Write(body) = Packet::text(0, text, font, 'l') else {
+            unreachable!()
+        };
+        assert_eq!(&body[8..], expected.as_bytes(), "{font} {text}");
+    }
+}
+
+#[test]
 fn status_and_last_departure_are_different_reads() {
     let mut unplugged = Machine::boot();
     write(&mut unplugged, "0200400S");
