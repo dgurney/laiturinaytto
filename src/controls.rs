@@ -74,6 +74,26 @@ fn label(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).color(MUTED));
 }
 
+pub fn modem_wait(ctx: &egui::Context, seconds: u64) {
+    egui::Area::new("modem_wait".into())
+        .anchor(Align2::CENTER_TOP, vec2(0., 6.))
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(DARK)
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(10, 4))
+                .show(ui, |ui| {
+                    ui.spacing_mut().interact_size.y = 0.;
+                    ui.horizontal(|ui| {
+                        ui.label("Waiting for modem");
+                        let time = format!("{:02}:{:02}", seconds / 60, seconds % 60);
+                        ui.label(RichText::new(time).monospace().color(ORANGE));
+                    });
+                });
+        });
+}
+
 fn demo_title(ui: &mut Ui) {
     ui.horizontal(|ui| {
         ui.label(
@@ -927,6 +947,14 @@ impl App {
             }
             ui.separator();
             if ui
+                .button("Wait for modem")
+                .on_hover_text("Clear the sign and let the controller time out after 2½–3 minutes.")
+                .clicked()
+            {
+                self.platform.wait_for_modem();
+                self.controls = false;
+            }
+            if ui
                 .button("Self-test")
                 .on_hover_text("Run the controller's DIP switch test through WD-Test")
                 .clicked()
@@ -934,7 +962,10 @@ impl App {
                 self.platform.mode = Mode::Diagnostics(0.);
                 self.controls = false;
             }
-            if matches!(self.platform.mode, Mode::Direct | Mode::Diagnostics(_)) {
+            if matches!(
+                self.platform.mode,
+                Mode::Direct | Mode::WaitingForModem | Mode::Diagnostics(_)
+            ) {
                 ui.checkbox(&mut self.platform.rear, "Rear face");
             }
             ui.separator();

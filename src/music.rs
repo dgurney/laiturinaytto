@@ -689,6 +689,21 @@ mod tests {
     }
 
     #[test]
+    fn waiting_for_the_modem_keeps_now_playing_available() {
+        use crate::service::{Mode, Platform, Schedule, Source};
+
+        let music = Music::with_feed(Arc::new(Mutex::new(None)));
+        let mut platform = Platform::new(Schedule::default());
+        platform.source = Source::Mpris(Box::new(music));
+        platform.wait_for_modem();
+        platform.advance(185.);
+        assert_eq!(platform.frame(), Machine::boot().departure(1, 0, 0));
+        platform.mode = Mode::Service;
+        assert!(matches!(platform.source, Source::Mpris(_)));
+        assert_eq!(platform.frame(), crate::machine::Display::default());
+    }
+
+    #[test]
     fn stays_blank_across_long_gaps_until_playback_starts() {
         let latest = Arc::new(Mutex::new(None));
         let mut music = Music::with_feed(latest.clone());

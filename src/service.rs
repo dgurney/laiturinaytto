@@ -152,6 +152,7 @@ pub enum Mode {
     Service,
     Artwork,
     Direct,
+    WaitingForModem,
     Blank,
     All,
     Boot(f64),
@@ -304,9 +305,22 @@ impl Platform {
     }
 
     pub fn direct(&mut self) -> &mut Machine {
-        self.source = Source::Loop;
         self.mode = Mode::Direct;
         self.link.get_or_insert_with(Machine::with_speech)
+    }
+
+    pub fn wait_for_modem(&mut self) {
+        self.rear = false;
+        self.direct().wait_for_modem();
+        self.mode = Mode::WaitingForModem;
+    }
+
+    pub fn modem_wait_seconds(&self) -> Option<u64> {
+        if self.mode != Mode::WaitingForModem {
+            return None;
+        }
+        let link = self.link.as_ref().unwrap();
+        (!link.fallback_active()).then(|| link.elapsed() as u64)
     }
 
     pub fn send_image(&mut self, frame: &Display) {
@@ -365,6 +379,9 @@ impl Platform {
             self.mode = Mode::Service;
             dt = time - Machine::boot_duration();
         }
+        if matches!(self.mode, Mode::Direct | Mode::WaitingForModem) {
+            return self.link.as_mut().unwrap().advance(dt);
+        }
         match &mut self.source {
             Source::Hsl(live) => {
                 live.advance(dt);
@@ -377,11 +394,10 @@ impl Platform {
             }
             Source::Loop => {}
         }
-        match self.mode {
-            Mode::Direct => return self.link.as_mut().unwrap().advance(dt),
-            Mode::Service => self.motion += dt,
-            _ => return None,
+        if self.mode != Mode::Service {
+            return None;
         }
+        self.motion += dt;
         if self.schedule.paused {
             if self.flashing() {
                 self.run_sign(dt);
@@ -445,7 +461,9 @@ impl Platform {
     pub fn frame(&self) -> Display {
         match self.mode {
             Mode::Artwork => self.art.clone(),
-            Mode::Direct => self.link.as_ref().unwrap().face(self.rear).clone(),
+            Mode::Direct | Mode::WaitingForModem => {
+                self.link.as_ref().unwrap().face(self.rear).clone()
+            }
             Mode::Diagnostics(t) => machine::probe::diagnostic_frame(t, self.rear),
             Mode::Blank => Display::default(),
             Mode::All => Display {
@@ -481,7 +499,7 @@ impl Platform {
         match self.mode {
             Mode::Boot(t) => Machine::next_boot_change(t) - t,
             Mode::Diagnostics(t) => machine::probe::diagnostic_delay(t),
-            Mode::Direct => self.link.as_ref().unwrap().wake_after(),
+            Mode::Direct | Mode::WaitingForModem => self.link.as_ref().unwrap().wake_after(),
             Mode::Service => {
                 match &self.source {
                     Source::Hsl(live) => return live.station.wake_after(),
@@ -511,6 +529,50 @@ impl Platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modem_silence_leaves_the_sign_blank_until_the_rom_recalls_record_01() {
+        let mut p = Platform::new(Schedule {
+            speed: 60.,
+            ..Default::default()
+        });
+        p.restart();
+        let service = p.frame();
+        p.rear = true;
+        p.wait_for_modem();
+        assert_eq!(p.modem_wait_seconds(), Some(0));
+        assert_eq!(p.frame(), Display::default());
+        p.advance(150.);
+        assert_eq!(p.modem_wait_seconds(), Some(150));
+        assert_eq!(p.frame(), Display::default());
+        p.advance(3.);
+        assert_eq!(p.modem_wait_seconds(), None);
+        assert_eq!(p.frame(), Machine::boot().departure(1, 0, 0));
+        p.wait_for_modem();
+        assert_eq!(p.modem_wait_seconds(), Some(0));
+        p.mode = Mode::Service;
+        assert_eq!(p.modem_wait_seconds(), None);
+        assert_eq!(p.frame(), service);
+        assert_eq!(p.remaining, 150.);
+    }
+
+    #[test]
+    fn waiting_stops_the_marquee_and_modem_contact_postpones_the_fallback() {
+        let mut p = Platform::new(Schedule::default());
+        p.direct().send(Packet::record(1, 0, "Closed"));
+        p.modem_scroll(&Custom::default(), false);
+        p.advance(2.);
+        p.wait_for_modem();
+        p.advance(120.);
+        assert_eq!(p.frame(), Display::default());
+        p.direct().transmit(Packet::text(0, "Notice", '0', 'l'));
+        assert_eq!(p.modem_wait_seconds(), None);
+        p.advance(60.);
+        let mut reference = Machine::boot();
+        assert_eq!(p.frame().lines[0], reference.text(0, "Notice", '0', 'l'));
+        p.advance(130.);
+        assert_eq!(p.frame().lines[0], reference.text(0, "Closed", '0', 'l'));
+    }
 
     #[test]
     fn custom_modem_buttons_use_the_same_front_sign() {

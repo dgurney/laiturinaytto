@@ -95,7 +95,7 @@ The [six station commands](docs/firmware.md) use a simulated 600 baud link. The 
 | --- | --- |
 | **Custom text** | Scroll just the top line by **24 columns** or **6 columns** under **600 baud modem**. Use **Scroll** for smooth host-side motion. **2 min countdown** adds a timer and train. |
 | **Pixels** | **Via modem** approximates a [picture with three text commands](docs/firmware.md#pictures-over-the-modem). **Copy packets** puts them on the clipboard. The CLI equivalents are `--modem-image FILE.png` and `--encode-image FILE.png`. |
-| **Display** | Run **Self-test** and switch to **Rear face** to inspect the other output. |
+| **Display** | **Wait for modem** clears the sign. A timer above the LCDs counts up until the firmware shows its [idle message](docs/firmware.md#changing-the-idle-screen) after about 2½–3 minutes. **Return to service** resumes the selected program. **Self-test** runs the hardware checks. Use **Rear face** to inspect the other output. |
 | **Announcements** | **Play all** reads the directory alphabetically. **ROM cycle** plays each recording twice in storage order. |
 
 ```sh

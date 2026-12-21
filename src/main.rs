@@ -455,6 +455,11 @@ impl eframe::App for App {
                     }
                     self.controls = !self.controls;
                 }
+                if self.demo.is_none()
+                    && let Some(seconds) = self.platform.modem_wait_seconds()
+                {
+                    controls::modem_wait(ctx, seconds);
+                }
                 if self.controls {
                     self.overlay(ctx);
                 }

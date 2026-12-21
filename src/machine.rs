@@ -334,6 +334,18 @@ impl Machine {
         self.transmit(packet);
     }
 
+    pub fn wait_for_modem(&mut self) {
+        // Stop queued writes and the marquee, keeping the sign's message bank.
+        self.queued.clear();
+        self.send(Packet::parse("0200400N").unwrap());
+    }
+
+    pub fn fallback_active(&self) -> bool {
+        // The ROM sets status F2 at 0921 after drawing both idle rows.
+        // Requesting status over the modem would reset the inactivity timer.
+        self.board.memory[0xbeb2] == b'2'
+    }
+
     pub fn busy(&self) -> bool {
         self.transmitting || !self.queued.is_empty() || !self.repeating.is_empty()
     }
