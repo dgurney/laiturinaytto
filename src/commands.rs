@@ -1,4 +1,5 @@
 use crate::{
+    hsl,
     live::Layout,
     machine::Packet,
     service::{Clock, Content, Custom, Mode, Platform, Service},
@@ -20,8 +21,10 @@ pub const HELP: &str = r#"Laiturinäyttö • Helsinki metro
   laiturinaytto --diagnostics    Run the controller's switch test
   laiturinaytto --gsp INPUT      Run a speech firmware command or boot program
   laiturinaytto --probe          Trace stdin in simulated time, without a window
-  laiturinaytto --live           Kontula, platform 2 · HSL westbound service
-  laiturinaytto --live-two       Kontula, platform 2 · next two departures
+  laiturinaytto --live [STOP]     HSL metro · bilingual
+  laiturinaytto --live-two [STOP] HSL metro · next two departures
+    STOP is "Station 1" or "Station 2", an HSL stop code, or a stop ID.
+    Default is "Kontula 2" (H0044, 1473602).
   laiturinaytto --now-playing [PLAYER]  Track details on macOS and Linux
   laiturinaytto --mpris [PLAYER] Linux alias for --now-playing
   laiturinaytto --demo [FILE]    Play sooda's demo from a local ZIP, HEX, or BIN
@@ -31,7 +34,8 @@ Click the face or press F1 for controls. Drag to move. Esc hides the controls.
 Space pauses departures, N advances, A announces, B blanks, F11 toggles fullscreen.
 
 --stdin accepts one command per line
-  live, live-two, loop             HSL bilingual, next two departures, or manual loop
+  live [STOP], live-two [STOP]     HSL bilingual or next two departures
+  loop                             Manual departure loop
   now-playing [PLAYER]             macOS bundle ID or Linux MPRIS name, omit for automatic
   mpris [PLAYER]                   Linux alias for now-playing
   show NUMBER [MIN:SEC [TRAIN]]    EEPROM message, optional duration and symbol 0–6
@@ -59,7 +63,7 @@ Use boot or boot no-speech in --probe to trace a fresh controller startup.
 Command-line sessions do not overwrite saved controls."#;
 
 pub enum Command {
-    Live(Layout),
+    Live(Layout, hsl::Platform),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     NowPlaying(Option<String>),
     Loop,
@@ -129,8 +133,20 @@ pub fn parse(input: &str) -> Result<Command, String> {
     let (verb, value) = input.split_once(' ').unwrap_or((input, ""));
     let bad = || format!("Invalid command {input:?}. See --help.");
     Ok(match verb {
-        "live" if value.is_empty() => Command::Live(Layout::Bilingual),
-        "live-two" if value.is_empty() => Command::Live(Layout::TwoDepartures),
+        "live" | "live-two" => {
+            let layout = if verb == "live" {
+                Layout::Bilingual
+            } else {
+                Layout::TwoDepartures
+            };
+            let value = value.trim();
+            let platform = if value.is_empty() {
+                hsl::DEFAULT
+            } else {
+                value.parse()?
+            };
+            Command::Live(layout, platform)
+        }
         "mpris" if !cfg!(target_os = "linux") => return Err("MPRIS requires Linux".into()),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         "now-playing" | "mpris" => Command::NowPlaying(if value.is_empty() {
@@ -338,15 +354,39 @@ mod tests {
     }
 
     #[test]
-    fn command_validation() {
+    fn metro_platform_selection() {
         assert!(matches!(
             parse("live"),
-            Ok(Command::Live(Layout::Bilingual))
+            Ok(Command::Live(Layout::Bilingual, hsl::DEFAULT))
         ));
         assert!(matches!(
             parse("live-two"),
-            Ok(Command::Live(Layout::TwoDepartures))
+            Ok(Command::Live(Layout::TwoDepartures, hsl::DEFAULT))
         ));
+        assert!(matches!(
+            parse("live   "),
+            Ok(Command::Live(Layout::Bilingual, hsl::DEFAULT))
+        ));
+        assert!(matches!(
+            parse("live   Helsingin yliopisto 1  "),
+            Ok(Command::Live(Layout::Bilingual, p)) if p.code == "H0021"
+        ));
+        assert!(matches!(
+            parse("live-two  E0021 "),
+            Ok(Command::Live(Layout::TwoDepartures, p)) if p.station == "Kivenlahti"
+        ));
+        for bad in [
+            "live Kontula",
+            "live Kontula 3",
+            "live-two Vuosaari 1",
+            "live 1234567",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn command_validation() {
         assert!(matches!(parse("loop"), Ok(Command::Loop)));
         assert!(matches!(parse("demo"), Ok(Command::Demo(None))));
         assert!(

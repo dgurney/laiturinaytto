@@ -57,7 +57,7 @@ Press `F1` to choose a mode or pass a flag at launch. Command-line sessions use 
 
 - **Departure loop** (default) cycles through your chosen stations and service messages. You can also scroll text, play announcements, and edit pixels. Drop a PNG onto the sign to convert it to 120 × 16.
 - **[Original controller](#original-controller)** accepts station commands (`--packet`, `--modem-scroll`, or `--modem-image`) and runs the built-in self-test (`--diagnostics`).
-- **Live HSL departures** show westbound trains at Kontula platform 2 (H0044, stop `1473602`). Choose a bilingual display (`--live`) or two departures in Finnish (`--live-two`). HSL's GTFS and GTFS-RT feeds need no API key. The app downloads about 88 MB on first use and caches Kontula trips daily.
+- **Live HSL departures** default to Kontula platform 2. Under **Departures → HSL metro**, choose a station and a departure platform. The track decal follows your selection. Choose a bilingual display (`--live`) or two departures in Finnish (`--live-two`). HSL's GTFS and GTFS-RT feeds need no API key. The app downloads about 88 MB on first use and caches the whole metro timetable daily.
 - **Now playing** (`--now-playing`, macOS and Linux) shows the title and artist, with elapsed time and duration on the minutes panel when available. Under **Departures → Now playing → Player**, **Automatic** prefers a playing app over a paused one and keeps the current app on a tie. Choose a specific player to follow it even when paused. If it disconnects, the sign stays blank until the same player returns.
 - **Assembly 2013 demo** (`--demo FILE`) plays sooda's *[next train takes no passengers](https://www.pouet.net/prod.php?which=61659)*. Drop the release ZIP onto the sign or [load the ZIP, `demo.hex`, or converted binary](roms/README.md#assembly-2013-demo).
 
@@ -66,6 +66,8 @@ Press `F1` to choose a mode or pass a flag at launch. Command-line sessions use 
 Run with `--help` for all flags and `--stdin` commands. Direct display flags skip the ~15s boot sequence.
 
 ```sh
+target/release/laiturinaytto --live "Itäkeskus 1"
+target/release/laiturinaytto --live-two "Aalto-yliopisto 2"
 target/release/laiturinaytto --clock 10:38 --show "23 2:30 4"
 target/release/laiturinaytto --text "Hyvää päivää!|God dag!"
 target/release/laiturinaytto --scroll "Seuraava juna ei ota matkustajia|Nästa tåg tar inga passagerare"
@@ -83,6 +85,7 @@ target/release/laiturinaytto --export-audio ./announcements
 } | target/release/laiturinaytto --stdin
 ```
 
+- `live [STOP]` and `live-two [STOP]` accept a station and platform (`Kontula 2`), HSL stop code (`H0044`), or stop ID (`1473602`). Omit the stop to return to Kontula platform 2. HSL groups metro departures by direction, so the sign uses platform 1 for eastbound trains and 2 for westbound trains. Only stops with departures are selectable.
 - `now-playing PLAYER` follows the player shown in the picker. Omit `PLAYER` to return to automatic selection. The same names work at launch with `--now-playing PLAYER`.
   - On **macOS**, use the app’s bundle ID, such as `now-playing com.apple.Music`. Players must report playback to macOS. Laiturinäyttö uses the system’s `osascript` to read the private MediaRemote framework, which can change with macOS updates.
   - On **Linux**, use an MPRIS name such as `now-playing audacious` or `now-playing org.mpris.MediaPlayer2.audacious`. The original `mpris` command and `--mpris` flag still work.

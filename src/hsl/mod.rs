@@ -1,20 +1,19 @@
-//! Kontula, platform 2. Only the timetable is persisted. Predictions and
+//! Helsinki metro. Only the timetable is persisted. Predictions and
 //! positions have independent freshness limits and never delay the display.
+mod platform;
 mod realtime;
 mod timetable;
 
+pub use platform::{DEFAULT, PLATFORMS, Platform};
 use realtime::{Positions, Update, Updates};
-use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs,
-    io::Write,
-    path::Path,
     thread::{self, JoinHandle},
     time::Duration,
 };
+use timetable::Timetable;
 
-const KONTULA: &str = "1473602";
 const SCHEDULE: &str = "https://infopalvelut.storage.hsldev.com/gtfs/hsl.zip";
 const UPDATES: &str = "https://realtime.hsl.fi/realtime/trip-updates/v2/hsl";
 const POSITIONS: &str = "https://realtime.hsl.fi/realtime/vehicle-positions/v2/hsl";
@@ -22,39 +21,19 @@ const DAY: i64 = 86400;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct Key {
     day: String,
     route: String,
+    direction: u32,
     start: String,
 }
 
-#[derive(Serialize, Deserialize)]
 struct Trip {
     key: Key,
     destination: String,
     arrival: i64,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct Timetable {
-    saved: i64,
-    trips: Vec<Trip>,
-}
-
-impl Timetable {
-    fn read(path: &Path) -> Result<Self> {
-        Ok(serde_json::from_slice(&fs::read(path)?)?)
-    }
-
-    fn write(&self, path: &Path) -> Result<()> {
-        let dir = path.parent().unwrap();
-        fs::create_dir_all(dir)?;
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        file.write_all(&serde_json::to_vec(self)?)?;
-        file.persist(path)?;
-        Ok(())
-    }
+    next_stop: u32,
 }
 
 fn download(agent: &ureq::Agent, url: &str, seconds: u64) -> Result<Vec<u8>> {
@@ -79,12 +58,13 @@ struct Download<T> {
 }
 
 impl<T: Send + 'static> Download<T> {
-    fn receive(&mut self, now: i64) {
+    fn receive(&mut self, now: i64) -> bool {
         if self.pending.as_ref().is_some_and(JoinHandle::is_finished) {
             match self.pending.take().unwrap().join().unwrap() {
                 Ok(data) => {
                     self.data = data;
                     self.error = None;
+                    return true;
                 }
                 Err(e) => {
                     let message = e.to_string();
@@ -96,6 +76,7 @@ impl<T: Send + 'static> Download<T> {
                 }
             }
         }
+        false
     }
 
     fn request(
@@ -119,19 +100,23 @@ pub struct Train {
 }
 
 pub struct Feed {
+    platform: Platform,
     agent: ureq::Agent,
     timetable: Download<Timetable>,
+    trips: Vec<Trip>,
     updates: Download<Updates>,
     positions: Download<Positions>,
-    passed: HashMap<Key, i64>,
+    passed: HashMap<u32, HashMap<Key, i64>>,
     pub trains: Vec<Train>,
 }
 
 impl Default for Feed {
     fn default() -> Self {
         Self {
+            platform: DEFAULT,
             agent: ureq::Agent::new_with_defaults(),
             timetable: Default::default(),
+            trips: Vec::new(),
             updates: Default::default(),
             positions: Default::default(),
             passed: HashMap::new(),
@@ -141,40 +126,57 @@ impl Default for Feed {
 }
 
 impl Feed {
-    pub fn new() -> Self {
-        let mut feed = Self::default();
+    pub fn new(platform: Platform) -> Self {
+        let mut feed = Self {
+            platform,
+            ..Self::default()
+        };
         if let Some(path) = cache_path()
             && let Ok(saved) = Timetable::read(&path)
         {
             feed.timetable.due = saved.saved + DAY;
+            feed.trips = saved.trips(platform.id);
             feed.timetable.data = saved;
         }
         feed
     }
 
+    pub fn platform(&self) -> Platform {
+        self.platform
+    }
+
+    pub fn select(&mut self, platform: Platform) {
+        self.platform = platform;
+        self.trips = self.timetable.data.trips(platform.id);
+        self.trains.clear();
+    }
+
     pub fn poll(&mut self, now: i64) {
-        self.timetable.receive(now);
+        if self.timetable.receive(now) {
+            self.trips = self.timetable.data.trips(self.platform.id);
+        }
         self.updates.receive(now);
         self.positions.receive(now);
 
         let agent = self.agent.clone();
         self.timetable.request(now, DAY, move || {
             let bytes = download(&agent, SCHEDULE, 90)?;
-            let times = Timetable {
-                saved: now,
-                trips: timetable::parse(&bytes)?,
-            };
-            if let Some(path) = cache_path()
-                && let Err(e) = times.write(&path)
-            {
-                eprintln!("Could not save Kontula timetable: {e}");
+            let times = timetable::parse(&bytes, now)?;
+            if let Some(path) = cache_path() {
+                if let Err(e) = times.write(&path) {
+                    eprintln!("Could not save metro timetable: {e}");
+                } else {
+                    let _ = fs::remove_file(path.with_file_name("kontula.json"));
+                }
             }
             Ok(times)
         });
 
-        let trips = &self.timetable.data.trips;
-        let first = trips.partition_point(|t| t.arrival < now - 3600);
-        if trips.get(first).is_some_and(|t| t.arrival < now + 3600) {
+        if self
+            .trips
+            .get(self.first_upcoming(now))
+            .is_some_and(|c| c.arrival < now + 3600)
+        {
             let agent = self.agent.clone();
             self.updates.request(now, 15, move || {
                 realtime::updates(&download(&agent, UPDATES, 5)?)
@@ -205,34 +207,48 @@ impl Feed {
     }
 
     pub fn empty_status(&self) -> &str {
-        if self.timetable.data.trips.is_empty() {
+        if self.timetable.data.is_empty() {
             return if self.timetable.error.is_some() {
                 "No timetable cached"
             } else {
                 "Loading HSL timetable…"
             };
         }
-        "No upcoming westbound service in the timetable"
+        "No upcoming service at this platform"
+    }
+
+    fn first_upcoming(&self, now: i64) -> usize {
+        self.trips.partition_point(|trip| trip.arrival < now - 3600)
     }
 
     fn next(&mut self, now: i64) -> (Vec<Train>, bool) {
         let updates = &self.updates.data;
         let fresh = (0..60).contains(&(now - updates.timestamp));
-        let trips = &self.timetable.data.trips;
-        let first = trips.partition_point(|t| t.arrival < now - 3600);
+        let first = self.first_upcoming(now);
         // A train seen leaving must not reappear when it drops out of a feed.
-        self.passed.retain(|_, arrival| *arrival >= now - 3600);
+        self.passed.retain(|_, stops| {
+            stops.retain(|_, arrival| *arrival >= now - 3600);
+            !stops.is_empty()
+        });
+        let passed = self.passed.entry(self.platform.id).or_default();
         let mut next = Vec::with_capacity(2);
         let mut near = false;
-        for trip in trips[first..].iter().take_while(|t| t.arrival < now + DAY) {
-            if self.passed.contains_key(&trip.key) {
+        for trip in self.trips[first..]
+            .iter()
+            .take_while(|t| t.arrival < now + DAY)
+        {
+            if passed.contains_key(&trip.key) {
                 continue;
             }
-            let update = updates.trips.get(&trip.key).filter(|_| fresh);
+            let update = updates
+                .trips
+                .get(&trip.key)
+                .filter(|_| fresh)
+                .and_then(|p| p.at(self.platform.id));
             let (mut arrival, mut departure) = match update {
                 Some(Update::Cancelled) => continue,
                 Some(Update::Passed) => {
-                    self.passed.insert(trip.key.clone(), trip.arrival);
+                    passed.insert(trip.key.clone(), trip.arrival);
                     continue;
                 }
                 Some(&Update::Expected { arrival, departure }) => (arrival, departure),
@@ -240,14 +256,12 @@ impl Feed {
             };
             let mut realtime = update.is_some();
             if arrival <= now + 45 {
-                if let Some(pos) = self
-                    .positions
-                    .data
-                    .get(&trip.key)
-                    .filter(|p| (0..=10).contains(&(now - p.timestamp)))
-                {
-                    if pos.passed {
-                        self.passed.insert(trip.key.clone(), trip.arrival);
+                if let Some(pos) = self.positions.data.get(&trip.key).filter(|p| {
+                    (0..=10).contains(&(now - p.timestamp))
+                        && (p.stop == self.platform.id || p.stop == trip.next_stop)
+                }) {
+                    if pos.stop == trip.next_stop {
+                        passed.insert(trip.key.clone(), trip.arrival);
                         continue;
                     }
                     realtime = true;
@@ -283,13 +297,18 @@ fn cache_path() -> Option<std::path::PathBuf> {
     Some(
         dirs::cache_dir()?
             .join(env!("CARGO_PKG_NAME"))
-            .join("kontula.json"),
+            .join("metro.json"),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use realtime::Prediction;
+
+    fn prediction(update: Update) -> Prediction {
+        Prediction::Stops(vec![(DEFAULT.id, update)])
+    }
 
     // The 19 December 2026 23:14 M1 TripUpdate captured by platform-display.
     const TRIP: &[u8] = b"\x0a\x06\x18\xcc\xe7\x9b\xd9\x06\x12\x3f\x1a\x3d\
@@ -298,26 +317,29 @@ mod tests {
 
     fn example() -> Feed {
         let mut feed = Feed::default();
-        feed.timetable.data.trips = vec![
-            Trip {
-                key: Key {
-                    day: "20261219".into(),
-                    route: "31M1".into(),
-                    start: "23:14:00".into(),
+        feed.timetable.data = serde_json::from_value(serde_json::json!({
+            "saved": 1797714892,
+            "services": [
+                {
+                    "days": [{"date": "20261219", "start": 1797631200}],
+                    "patterns": [{
+                        "route": "31M1", "direction": 1, "start": "23:14:00",
+                        "destination": "Kivenlahti",
+                        "calls": [[1473602, 83760, 1454602], [1454602, 83880, 1453602]]
+                    }]
                 },
-                destination: "Kivenlahti".into(),
-                arrival: 1797714960,
-            },
-            Trip {
-                key: Key {
-                    day: "20261220".into(),
-                    route: "31M2".into(),
-                    start: "06:14:00".into(),
-                },
-                destination: "Tapiola".into(),
-                arrival: 1797740160,
-            },
-        ];
+                {
+                    "days": [{"date": "20261220", "start": 1797717600}],
+                    "patterns": [{
+                        "route": "31M2", "direction": 1, "start": "06:14:00",
+                        "destination": "Tapiola",
+                        "calls": [[1473602, 22560, 1454602]]
+                    }]
+                }
+            ]
+        }))
+        .unwrap();
+        feed.select(DEFAULT);
         feed.updates.data = realtime::updates(TRIP).unwrap();
         feed
     }
@@ -345,6 +367,27 @@ mod tests {
         assert_eq!(schedule.data, 2);
         assert!(schedule.error.is_none());
         assert_eq!(schedule.due, 65 + DAY);
+    }
+
+    #[test]
+    fn refresh_uses_the_platform_selected_while_downloading() {
+        let table = example().timetable.data;
+        let mut feed = Feed::default();
+        let now = table.saved;
+        feed.updates.due = now + DAY;
+        feed.positions.due = now + DAY;
+        feed.timetable.request(now, DAY, move || Ok(table));
+        feed.select("Myllypuro 2".parse().unwrap());
+        while feed.timetable.pending.is_some() {
+            feed.poll(now);
+            thread::yield_now();
+        }
+        assert_eq!(feed.trains.len(), 1);
+        assert_eq!(feed.trains[0].arrival, 1797715080);
+        feed.select(DEFAULT);
+        feed.poll(now);
+        assert_eq!(feed.trains.len(), 2);
+        assert_eq!(feed.trains[0].arrival, 1797714960);
     }
 
     #[test]
@@ -414,10 +457,11 @@ mod tests {
         assert_eq!(scheduled.arrival, 1797714960);
         assert!(!scheduled.realtime);
         let cache = tempfile::tempdir()?;
-        let path = cache.path().join("kontula.json");
+        let path = cache.path().join("metro.json");
         feed.timetable.data.write(&path)?;
         let mut offline = Feed::default();
         offline.timetable.data = Timetable::read(&path)?;
+        offline.select(DEFAULT);
         assert_eq!(offline.next(scheduled.arrival + 29).0[0], scheduled);
         assert_eq!(
             offline.next(scheduled.arrival + 30).0[0].destination,
@@ -440,16 +484,16 @@ mod tests {
             bytes.extend(stop.as_bytes());
             realtime::positions(&bytes)
         };
-        feed.positions.data = position(1, KONTULA)?;
+        feed.positions.data = position(1, "1473602")?;
         assert_eq!(feed.next(now).0[0].destination, "Kivenlahti");
         assert_eq!(feed.next(now + 11).0[0].destination, "Tapiola");
-        let key = feed.timetable.data.trips[0].key.clone();
+        let key = feed.trips[0].key.clone();
         feed.updates.data.trips.insert(
             key,
-            Update::Expected {
+            prediction(Update::Expected {
                 arrival: now - 20,
                 departure: now + 20,
-            },
+            }),
         );
         feed.positions.data = position(2, "1454602")?;
         assert_eq!(feed.next(now).0[0].destination, "Tapiola");
@@ -459,26 +503,60 @@ mod tests {
     }
 
     #[test]
+    fn switching_platforms_keeps_predictions_and_passed_trains_local() {
+        let mut feed = example();
+        let now = feed.updates.data.timestamp;
+        let next: Platform = "Myllypuro 2".parse().unwrap();
+        let key = feed.trips[0].key.clone();
+        let stops = vec![
+            (DEFAULT.id, Update::Passed),
+            (
+                next.id,
+                Update::Expected {
+                    arrival: now + 140,
+                    departure: now + 160,
+                },
+            ),
+        ];
+        feed.updates
+            .data
+            .trips
+            .insert(key, Prediction::Stops(stops));
+        feed.trains = feed.next(now).0;
+        assert_eq!(feed.trains[0].destination, "Tapiola");
+        feed.select(next);
+        assert!(feed.trains.is_empty());
+        let train = feed.next(now).0.remove(0);
+        assert_eq!(train.destination, "Kivenlahti");
+        assert_eq!(train.arrival, now + 140);
+        assert!(train.realtime);
+        feed.updates.data.trips.clear();
+        feed.select(DEFAULT);
+        assert_eq!(feed.next(now).0[0].destination, "Tapiola");
+    }
+
+    #[test]
     fn the_earliest_prediction_wins_and_cancelled_trips_are_skipped() {
         let mut feed = example();
-        let key = feed.timetable.data.trips[0].key.clone();
-        let following = feed.timetable.data.trips[1].key.clone();
+        let key = feed.trips[0].key.clone();
+        let following = feed.trips[1].key.clone();
         let now = 1797714892;
         feed.updates.data.trips.insert(
             following,
-            Update::Expected {
+            prediction(Update::Expected {
                 arrival: now + 77,
                 departure: now + 97,
-            },
+            }),
         );
         let third = Key {
             start: "06:24:00".into(),
-            ..feed.timetable.data.trips[1].key.clone()
+            ..feed.trips[1].key.clone()
         };
-        feed.timetable.data.trips.push(Trip {
+        feed.trips.push(Trip {
             key: third.clone(),
             destination: "Matinkylä".into(),
             arrival: 1797740760,
+            next_stop: 1454602,
         });
         let destinations = |feed: &mut Feed| {
             feed.next(now)
@@ -488,9 +566,12 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(destinations(&mut feed), ["Tapiola", "Kivenlahti"]);
-        feed.updates.data.trips.insert(key, Update::Cancelled);
+        feed.updates.data.trips.insert(key, Prediction::Cancelled);
         assert_eq!(destinations(&mut feed), ["Tapiola", "Matinkylä"]);
-        feed.updates.data.trips.insert(third, Update::Passed);
+        feed.updates
+            .data
+            .trips
+            .insert(third, prediction(Update::Passed));
         assert_eq!(destinations(&mut feed), ["Tapiola"]);
     }
 
@@ -498,19 +579,31 @@ mod tests {
     #[ignore = "downloads the complete HSL timetable and both real-time feeds"]
     fn hsl_feeds() -> Result<()> {
         let agent = ureq::Agent::new_with_defaults();
-        let trips = timetable::parse(&download(&agent, SCHEDULE, 90)?)?;
+        let table = timetable::parse(
+            &download(&agent, SCHEDULE, 90)?,
+            chrono::Utc::now().timestamp(),
+        )?;
         let updates = realtime::updates(&download(&agent, UPDATES, 5)?)?;
         let positions = realtime::positions(&download(&agent, POSITIONS, 3)?)?;
         let now = chrono::Utc::now().timestamp();
+        assert_eq!(table.stops(), PLATFORMS.iter().map(|p| p.id).collect());
         let mut feed = Feed::default();
-        feed.timetable.data.trips = trips;
+        feed.timetable.data = table;
         feed.updates.data = updates;
         feed.positions.data = positions;
-        let trains = feed.next(now).0;
-        eprintln!("{} trips, next {trains:?}", feed.timetable.data.trips.len());
-        assert_eq!(trains.len(), 2);
-        assert!(trains[0].arrival <= trains[1].arrival);
-        assert!(trains.iter().all(|train| !train.destination.is_empty()));
+        for &p in PLATFORMS {
+            feed.select(p);
+            assert!(
+                feed.trips
+                    .iter()
+                    .all(|t| t.key.direction + 1 == u32::from(p.number)),
+                "{p:?}"
+            );
+            let trains = feed.next(now).0;
+            assert_eq!(trains.len(), 2, "{p:?}");
+            assert!(trains[0].arrival <= trains[1].arrival);
+            assert!(trains.iter().all(|train| !train.destination.is_empty()));
+        }
         assert!((now - feed.updates.data.timestamp).abs() < 60);
         Ok(())
     }

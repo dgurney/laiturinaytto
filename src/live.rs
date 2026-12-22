@@ -1,6 +1,6 @@
 //! Station-side modem sender for bilingual and two-departure layouts.
 use crate::{
-    hsl::{Feed, Train},
+    hsl::{Feed, Platform, Train},
     machine::{Display, MINUTE_SECONDS, Machine, Packet},
 };
 use chrono::Utc;
@@ -19,11 +19,24 @@ pub struct Live {
 }
 
 impl Live {
-    pub fn new() -> Self {
-        Self {
-            feed: Feed::new(),
+    pub fn new(platform: Platform) -> Self {
+        let mut live = Self {
+            feed: Feed::new(platform),
             station: Station::new(),
             last_poll: 0,
+        };
+        live.poll();
+        live
+    }
+
+    pub fn select(&mut self, platform: Platform, layout: Layout) {
+        if self.feed.platform() != platform {
+            self.feed.select(platform);
+            self.last_poll = 0;
+            self.poll();
+            self.station.reset(layout);
+        } else {
+            self.station.set_layout(layout);
         }
     }
 
@@ -147,12 +160,16 @@ impl Station {
 
     pub fn set_layout(&mut self, layout: Layout) {
         if self.layout() != layout {
-            *self = Self {
-                right: self.right,
-                two: (layout == Layout::TwoDepartures).then(TwoDepartures::default),
-                ..Self::new()
-            };
+            self.reset(layout);
         }
+    }
+
+    fn reset(&mut self, layout: Layout) {
+        *self = Self {
+            right: self.right,
+            two: (layout == Layout::TwoDepartures).then(TwoDepartures::default),
+            ..Self::new()
+        };
     }
 
     pub fn display(&self) -> Display {
@@ -185,6 +202,11 @@ impl Station {
             "Siilitie" => return 19,
             "Itäkeskus" => return 20,
             "Myllypuro" => return 21,
+            "Kontula" => return 22,
+            "Mellunmäki" => return 23,
+            "Puotila" => return 24,
+            "Rastila" => return 25,
+            "Vuosaari" => return 26,
             "Tapiola" => ["  Tapiolaan", "  Till Hagalund"],
             "Kivenlahti" => ["    Kivenlahteen", "    Till Stensvik"],
             "Matinkylä" => ["   Matinkylään", "   Till Mattby"],
@@ -262,6 +284,17 @@ mod tests {
             destination: destination.into(),
             arrival,
             realtime: false,
+        }
+    }
+
+    #[test]
+    fn eastbound_termini_use_the_bilingual_rom_records() {
+        let mut station = Station::new();
+        let mut rom = Machine::boot();
+        for (name, number) in [("Mellunmäki", 23), ("Vuosaari", 26)] {
+            station.update(0., 0, &[train(name, 210)]);
+            station.update(4., 4, &[train(name, 210)]);
+            assert_eq!(station.display(), rom.departure(number, 3, 4));
         }
     }
 

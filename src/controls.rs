@@ -1,7 +1,7 @@
 use crate::{
     App, Command, demo,
     face::Layout,
-    fullscreen,
+    fullscreen, hsl,
     live::Layout as LiveLayout,
     machine::Packet,
     service::{Clock, Content, Custom, Mode, Source},
@@ -129,6 +129,36 @@ fn choice<T: Copy + PartialEq>(
                 ui.selectable_value(current, k, name);
             }
         });
+}
+
+fn metro_platform(ui: &mut Ui, current: &mut hsl::Platform) {
+    ComboBox::from_id_salt("metro_station")
+        .width(158.)
+        .selected_text(current.station)
+        .show_ui(ui, |ui| {
+            for stops in hsl::PLATFORMS.chunk_by(|a, b| a.station == b.station) {
+                let station = stops[0].station;
+                if ui
+                    .selectable_label(station == current.station, station)
+                    .clicked()
+                {
+                    *current = *stops
+                        .iter()
+                        .find(|p| p.number == current.number)
+                        .unwrap_or(&stops[0]);
+                }
+            }
+        });
+    let station = current.station;
+    for &p in hsl::PLATFORMS.iter().filter(|p| p.station == station) {
+        let title = if p.number == 1 {
+            "1 · Eastbound"
+        } else {
+            "2 · Westbound"
+        };
+        ui.selectable_value(current, p, title)
+            .on_hover_text(format!("Platform {} · {} · {}", p.number, p.code, p.id));
+    }
 }
 
 fn numeric(ui: &mut Ui, value: &mut u8, max: u8) -> bool {
@@ -321,10 +351,16 @@ impl App {
             if ui.selectable_label(manual, "Departure loop").clicked() && !manual {
                 self.execute(ui.ctx(), Command::Loop);
             }
-            if ui.selectable_label(live, "HSL · Kontula").on_hover_text(
-                "Westbound from platform 2. Downloads HSL’s timetable on first use (about 88 MB)."
-            ).clicked() && !live {
-                self.execute(ui.ctx(), Command::Live(LiveLayout::Bilingual));
+            if ui
+                .selectable_label(live, "HSL metro")
+                .on_hover_text("Downloads HSL’s timetable on first use (about 88 MB).")
+                .clicked()
+                && !live
+            {
+                self.execute(
+                    ui.ctx(),
+                    Command::Live(LiveLayout::Bilingual, self.hsl_platform),
+                );
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
@@ -342,7 +378,7 @@ impl App {
             }
             if self.platform.source.is_hsl() {
                 ui.separator();
-                label(ui, "Westbound   ·   Platform 2   ·   Helsinki time");
+                metro_platform(ui, &mut self.hsl_platform);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.hyperlink_to("© HSL · CC BY 4.0", "https://www.hsl.fi/en/opendata");
                 });
@@ -386,9 +422,9 @@ impl App {
                 label(ui, "Four-car train");
                 ui.selectable_value(&mut live.station.right, false, "Left");
                 ui.selectable_value(&mut live.station.right, true, "Right");
-                label(ui, "Flashes during the last minute.");
+                label(ui, "Flashes during the last minute.   ·   Helsinki time");
             });
-            live.station.set_layout(layout);
+            live.select(self.hsl_platform, layout);
             let count = if layout == LiveLayout::TwoDepartures {
                 2
             } else {
@@ -914,7 +950,7 @@ impl App {
             }
             ui.checkbox(&mut self.appearance.info_left, "Minutes left");
             if self.platform.source.is_hsl() {
-                label(ui, "Raide 2 Spår");
+                label(ui, &format!("Raide {} Spår", self.hsl_platform.number));
             } else {
                 choice(
                     ui,

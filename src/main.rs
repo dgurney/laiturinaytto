@@ -54,6 +54,7 @@ struct App {
     face: Face,
     appearance: Appearance,
     platform: Platform,
+    hsl_platform: hsl::Platform,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     music_player: Option<String>,
     draft: Custom,
@@ -81,6 +82,7 @@ impl App {
     fn new(settings: Settings, persist: bool, input: Option<Receiver<Command>>) -> Self {
         Self {
             platform: Platform::new(settings.schedule),
+            hsl_platform: hsl::DEFAULT,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             music_player: None,
             appearance: settings.appearance,
@@ -179,11 +181,12 @@ impl App {
             }
         }
         match cmd {
-            Command::Live(layout) => {
+            Command::Live(layout, platform) => {
+                self.hsl_platform = platform;
                 if let Source::Hsl(live) = &mut self.platform.source {
-                    live.station.set_layout(layout);
+                    live.select(platform, layout);
                 } else {
-                    let mut live = live::Live::new();
+                    let mut live = live::Live::new(platform);
                     live.station.set_layout(layout);
                     self.platform.source = Source::Hsl(Box::new(live));
                 }
@@ -417,7 +420,7 @@ impl eframe::App for App {
                     player.display().cloned().unwrap_or_default()
                 } else {
                     if self.platform.source.is_hsl() {
-                        appearance.track = 2;
+                        appearance.track = self.hsl_platform.number;
                     }
                     self.platform.frame()
                 };
@@ -572,10 +575,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "--stdin" => stdin = true,
-            "--live" | "--live-two" | "--read" | "--diagnostics" => {
-                queue.push(commands::parse(&arg[2..])?)
-            }
-            "--now-playing" | "--mpris" => {
+            "--read" | "--diagnostics" => queue.push(commands::parse(&arg[2..])?),
+            "--live" | "--live-two" | "--now-playing" | "--mpris" => {
                 let name = args.next_if(|s| !s.starts_with('-')).unwrap_or_default();
                 queue.push(commands::parse(&format!("{} {name}", &arg[2..]))?);
             }

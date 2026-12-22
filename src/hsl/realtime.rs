@@ -1,10 +1,8 @@
 //! HSL GTFS Realtime. Decode just the fields we use with prost, without
 //! requiring protoc at build time or allocating the rest of the regional feed.
-use super::{KONTULA, Key, Result};
+use super::{Key, Result};
 use prost::Message;
 use std::collections::HashMap;
-
-const MYLLYPURO: &str = "1454602";
 
 #[derive(Message)]
 struct Feed {
@@ -43,10 +41,11 @@ struct Descriptor {
 }
 
 impl Descriptor {
-    fn westbound(self) -> Option<Key> {
-        (self.direction == 1 && self.route.starts_with("31M")).then_some(Key {
+    fn metro(self) -> Option<Key> {
+        self.route.starts_with("31M").then_some(Key {
             day: self.day,
             route: self.route,
+            direction: self.direction,
             start: self.start,
         })
     }
@@ -102,7 +101,42 @@ pub enum Update {
 #[derive(Default)]
 pub struct Updates {
     pub timestamp: i64,
-    pub trips: HashMap<Key, Update>,
+    pub trips: HashMap<Key, Prediction>,
+}
+
+pub enum Prediction {
+    Cancelled,
+    Stops(Vec<(u32, Update)>),
+}
+
+impl Prediction {
+    pub fn at(&self, stop: u32) -> Option<&Update> {
+        match self {
+            Self::Cancelled => Some(&Update::Cancelled),
+            Self::Stops(stops) => stops
+                .iter()
+                .find_map(|(id, update)| (*id == stop).then_some(update)),
+        }
+    }
+}
+
+impl Stop {
+    fn prediction(self) -> Option<(u32, Update)> {
+        let departure = self.departure.unwrap_or_default();
+        let status = if self.relationship == 1 {
+            Update::Cancelled
+        } else if departure.uncertainty == Some(0) {
+            // HSL marks a measured departure with explicit zero uncertainty.
+            Update::Passed
+        } else {
+            let arrival = self.arrival.and_then(|e| e.time).or(departure.time)?;
+            Update::Expected {
+                arrival,
+                departure: departure.time.unwrap_or(arrival + 30),
+            }
+        };
+        Some((self.id.parse().ok()?, status))
+    }
 }
 
 pub fn updates(bytes: &[u8]) -> Result<Updates> {
@@ -110,31 +144,21 @@ pub fn updates(bytes: &[u8]) -> Result<Updates> {
     let mut trips = HashMap::new();
     for update in feed.entities.into_iter().filter_map(|e| e.update) {
         let cancelled = update.trip.relationship == 3;
-        let Some(key) = update.trip.westbound() else {
+        let Some(key) = update.trip.metro() else {
             continue;
         };
-        if cancelled {
-            trips.insert(key, Update::Cancelled);
-            continue;
-        }
-        let Some(stop) = update.stops.into_iter().find(|s| s.id == KONTULA) else {
-            continue;
-        };
-        let departure = stop.departure.unwrap_or_default();
-        let status = if stop.relationship == 1 {
-            Update::Cancelled
-        } else if departure.uncertainty == Some(0) {
-            // HSL marks a measured departure with explicit zero uncertainty.
-            Update::Passed
-        } else if let Some(arrival) = stop.arrival.and_then(|e| e.time).or(departure.time) {
-            Update::Expected {
-                arrival,
-                departure: departure.time.unwrap_or(arrival + 30),
-            }
+        let prediction = if cancelled {
+            Prediction::Cancelled
         } else {
-            continue;
+            Prediction::Stops(
+                update
+                    .stops
+                    .into_iter()
+                    .filter_map(Stop::prediction)
+                    .collect(),
+            )
         };
-        trips.insert(key, status);
+        trips.insert(key, prediction);
     }
     Ok(Updates {
         timestamp: feed.header.timestamp as i64,
@@ -144,7 +168,7 @@ pub fn updates(bytes: &[u8]) -> Result<Updates> {
 
 pub struct Position {
     pub timestamp: i64,
-    pub passed: bool,
+    pub stop: u32,
     pub stopped: bool,
 }
 
@@ -154,14 +178,14 @@ pub fn positions(bytes: &[u8]) -> Result<Positions> {
     let feed = Feed::decode(bytes)?;
     let mut positions = HashMap::new();
     for v in feed.entities.into_iter().filter_map(|e| e.vehicle) {
-        if matches!(v.stop.as_str(), KONTULA | MYLLYPURO)
-            && let Some(key) = v.trip.westbound()
+        if let Some(key) = v.trip.metro()
+            && let Ok(stop) = v.stop.parse()
         {
             positions.insert(
                 key,
                 Position {
                     timestamp: v.timestamp as i64,
-                    passed: v.stop == MYLLYPURO,
+                    stop,
                     stopped: v.status == 1,
                 },
             );
@@ -181,7 +205,7 @@ mod tests {
             ("12:00:00", 1, 3, 0, None),
             ("12:05:00", 1, 0, 1, None),
             ("12:10:00", 1, 0, 0, Some(0)),
-            ("12:15:00", 0, 3, 0, None),
+            ("12:10:00", 0, 3, 0, None),
         ] {
             feed.entities.push(Entity {
                 update: Some(TripUpdate {
@@ -193,7 +217,7 @@ mod tests {
                         relationship,
                     },
                     stops: vec![Stop {
-                        id: KONTULA.into(),
+                        id: "1473602".into(),
                         relationship: skipped,
                         departure: Some(Event {
                             uncertainty,
@@ -206,14 +230,14 @@ mod tests {
             });
         }
         let result = updates(&feed.encode_to_vec())?.trips;
-        assert_eq!(result.len(), 3);
+        assert_eq!(result.len(), 4);
         for (key, update) in result {
             assert_eq!(
-                update,
-                if key.start == "12:10:00" {
-                    Update::Passed
+                update.at(1473602).unwrap(),
+                if key.start == "12:10:00" && key.direction == 1 {
+                    &Update::Passed
                 } else {
-                    Update::Cancelled
+                    &Update::Cancelled
                 }
             );
         }
