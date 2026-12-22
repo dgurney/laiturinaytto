@@ -475,4 +475,36 @@ mod tests {
                 .contains(r"VS.\r\nV2.\r\nV3.")
         );
     }
+
+    #[test]
+    fn full_phrase_queue_has_a_rom_stack_bug_and_resets_cleanly() {
+        let mut unit = Gsp::default();
+        let twenty = format!("{}IK.", "IK ".repeat(19));
+        assert_eq!(unit.send(twenty.as_bytes()).unwrap().phrases.len(), 20);
+
+        // F533/F534 push the descriptor. F539 branches directly to RTS at F556
+        // when the queue pointer reaches FD, leaving those two bytes on the stack.
+        assert_eq!(
+            &MCU[0x533..0x53b],
+            &[0x36, 0x37, 0xd6, 0xb1, 0xc1, 0xfd, 0x2c, 0x1b]
+        );
+        assert_eq!(MCU[0x556], 0x39);
+        let twenty_one = format!("{}IK.", "IK ".repeat(20));
+        assert!(unit.send(twenty_one.as_bytes()).is_err());
+        assert_eq!(unit.send(b"IK.").unwrap().phrases, [(PHRASES[2], 7)]);
+    }
+
+    #[test]
+    fn replay_of_missing_fallback_is_bounded_and_resets_cleanly() {
+        let mut unit = Gsp::default();
+        assert_eq!(&BANKS[0][0x3b..0x3d], &[0, 0]);
+        assert!(unit.send(b"@F+.XX.").unwrap().samples.is_empty());
+        // F924 marks one queued phrase before F92D checks the null fallback.
+        // Replay uses that count at F8A1 and loads descriptor zero at F8B1.
+        assert_eq!(unit.board.ram[0xb1], 0xd7);
+        assert_eq!(unit.board.ram[0xb6], 0xd7);
+        assert_eq!(&unit.board.ram[0xd5..0xd7], &[0, 0]);
+        assert!(unit.send(b"@R.").is_err());
+        assert_eq!(unit.send(b"IK.").unwrap().phrases, [(PHRASES[2], 7)]);
+    }
 }

@@ -2,6 +2,8 @@
 mod artwork;
 #[cfg(test)]
 mod firmware_tests;
+#[cfg(test)]
+mod fuzz_tests;
 mod ports;
 pub mod probe;
 

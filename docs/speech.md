@@ -97,7 +97,7 @@ EOF
 
 Use uppercase codes. Separate words with a space, carriage return (CR), or line feed (LF). End the last word with `.`, `,`, `!`, `?`, `;`, or `:` to start playback. `RL KP.` plays two phrases in order. Even one extra space matters. `RL .` gives silence on the Helsinki unit.
 
-The queue at `00D5–00FC` holds **20 two-byte slots**. The routine at `F52D` stores a level for each slot starting at `00C0`. Twenty copies of `S1` produced 871,800 audio bytes.
+The queue at `00D5–00FC` holds **20 two-byte slots**. The routine at `F52D` stores a level for each slot starting at `00C0`. Twenty copies of `S1` produced 871,800 audio bytes. A 21st phrase hits a ROM stack bug, and replaying a missing fallback (`@F+.XX.@R.`) causes runaway playback. In both cases, the emulator stops execution and resets the unit; see [input fuzzing](fuzzing.md) for reproductions and traces.
 
 | Input | MCU vector | Observed action |
 | --- | --- | --- |
