@@ -41,7 +41,7 @@ Space pauses departures, N advances, A announces, B blanks, F11 toggles fullscre
   show NUMBER [MIN:SEC [TRAIN]]    EEPROM message, optional duration and symbol 0–6
   text Top|Bottom                  Write two lines in the ROM font
   scroll Top|Bottom                Scroll arbitrary text
-  image FILE.png                   Black pixels on a 120 × 16 white canvas
+  image FILE.png                   Direct LCD image, 120 × 16 black on white
   modem-image FILE.png             Fit ROM glyphs and send through the modem
   modem-scroll TEXT                Shift the upper row in 24-column steps at 600 baud
   modem-scroll-fine TEXT           Shift one mixed-case letter at a time (6 columns)
@@ -51,7 +51,7 @@ Space pauses departures, N advances, A announces, B blanks, F11 toggles fullscre
   diagnostics                      Address, font, segments, and watchdog test
   gsp BYTES                        Speech serial input, e.g. @E+.@A-.A or esc
   gsp cycle, gsp select 1–6        Run either standalone speech boot program
-  frame BITS                       5520 unpadded LCD data bits
+  frame BITS                       Write 5520 unpadded bits directly to the LCDs
   clock system|HH:MM               Local time or a fixed dial
   say RL|KP|IK|MM|VS|S1            Play a recording
   demo [FILE]                      Play or restart next train takes no passengers

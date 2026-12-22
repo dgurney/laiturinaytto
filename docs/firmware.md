@@ -180,7 +180,7 @@ Each write replaces a **whole chain**. To fill a module with a stripe, join 24 `
 
 ### Pictures over the modem
 
-In **F1 → Pixels**, draw, drop a PNG, or use the current display. **Via modem** sends three `T` writes to the front face. Watch each chain update separately. **Copy packets** copies the three lines for reuse. Patterns built from ROM glyphs can match exactly. Other pictures lose detail.
+In **F1 → Pixels**, draw, drop a PNG, or use the current display. **Modem → Send** sends three `T` writes to the front face. Watch each chain update separately. **Copy packets** copies the three lines for reuse. Patterns built from ROM glyphs can match exactly. Other pictures lose detail.
 
 The command line accepts a black-on-white PNG and resizes it to 120 × 16, with the auxiliary pair on the right. Try the window first, then trace the same packets.
 

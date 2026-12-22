@@ -44,7 +44,7 @@ const ALIGN: [(char, &str); 4] = [
     ('z', "Modules"),
 ];
 
-#[derive(PartialEq, Copy, Clone)]
+#[derive(PartialEq, Copy, Clone, Hash)]
 pub enum Tab {
     Departures,
     Text,
@@ -78,6 +78,29 @@ fn label(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).color(MUTED));
 }
 
+fn section(ui: &mut Ui, name: &str, controls: impl FnOnce(&mut Ui)) {
+    if ui.available_width() < 330. {
+        label(ui, name);
+        ui.horizontal_wrapped(controls);
+        return;
+    }
+    ui.horizontal_top(|ui| {
+        ui.horizontal(|ui| {
+            ui.set_width(88.);
+            label(ui, name);
+        });
+        ui.horizontal_wrapped(controls);
+    });
+}
+
+fn slider(ui: &mut Ui, name: &str, value: &mut f32) -> egui::Response {
+    if ui.available_size_before_wrap().x < ui.spacing().slider_width + 60. {
+        ui.end_row();
+    }
+    label(ui, name);
+    ui.add(Slider::new(value, 0.0..=1.0).show_value(false))
+}
+
 pub fn modem_wait(ctx: &egui::Context, seconds: u64) {
     egui::Area::new("modem_wait".into())
         .anchor(Align2::CENTER_TOP, vec2(0., 6.))
@@ -99,22 +122,16 @@ pub fn modem_wait(ctx: &egui::Context, seconds: u64) {
 }
 
 fn demo_title(ui: &mut Ui) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new("next train takes no passengers")
-                .strong()
-                .color(ORANGE),
-        );
-        label(
-            ui,
-            "sooda   ·   Assembly 2013   ·   Real Wild   ·   Teensy++ 2.0",
-        );
-    });
+    ui.strong("next train takes no passengers")
+        .on_hover_text("sooda · Assembly 2013 · Real Wild · Teensy++ 2.0");
+}
+
+fn primary(text: &str) -> Button<'static> {
+    Button::new(RichText::new(text).color(DARK).strong()).fill(ORANGE)
 }
 
 fn action(ui: &mut Ui, text: &str) -> bool {
-    ui.add(Button::new(RichText::new(text).color(DARK).strong()).fill(ORANGE))
-        .clicked()
+    ui.add(primary(text)).clicked()
 }
 
 fn choice<T: Copy + PartialEq>(
@@ -184,10 +201,8 @@ fn numeric(ui: &mut Ui, value: &mut u8, max: u8) -> bool {
 impl App {
     pub fn overlay(&mut self, ctx: &egui::Context) {
         let area = ctx.content_rect();
-        let width = (area.width() - 48.).min(908.);
-        let align = if self.demo.is_some()
-            || (self.tab == Tab::Clock && self.appearance.layout == Layout::Right)
-        {
+        let width = (area.width() - 48.).min(832.);
+        let align = if self.demo.is_some() || self.appearance.layout == Layout::Right {
             Align2::LEFT_BOTTOM
         } else {
             Align2::RIGHT_BOTTOM
@@ -210,43 +225,78 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_width(width);
                         ui.set_max_height(area.height() - 48.);
-                        egui::ScrollArea::vertical().show(ui, |ui| self.controls_panel(ui));
+                        self.controls_panel(ui);
                     });
             });
     }
 
     fn controls_panel(&mut self, ui: &mut Ui) {
         if self.demo.is_some() {
-            self.demo_controls(ui);
+            egui::ScrollArea::vertical().show(ui, |ui| self.demo_controls(ui));
             return;
         }
+        // Keep navigation at the bottom as pages change height.
+        let nav_height = ui.spacing().interact_size.y + 2. * ui.spacing().item_spacing.y + 6.;
+        egui::ScrollArea::vertical()
+            .id_salt(self.tab)
+            .max_height(ui.available_height() - nav_height)
+            .show(ui, |ui| match self.tab {
+                Tab::Departures => self.departures(ui),
+                Tab::Text => self.text(ui),
+                Tab::Clock => self.clock(ui),
+                Tab::Audio => self.audio(ui),
+                Tab::Pixels => self.pixels(ui),
+                Tab::View => self.view(ui),
+                Tab::Demo => {
+                    section(ui, "Demo", |ui| {
+                        demo_title(ui);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if self.demo_path.is_some() && action(ui, "Play") {
+                            self.execute(ui.ctx(), Command::Demo(None));
+                            self.controls = self.demo.is_none();
+                        }
+                        ui.hyperlink_to("Get demo", "https://www.pouet.net/prod.php?which=61659")
+                            .on_hover_text(
+                                "Drop the ZIP, demo.hex, or BIN file onto the sign to play.",
+                            );
+                    });
+                    if !self.demo_error.is_empty() {
+                        ui.colored_label(ORANGE, &self.demo_error);
+                    }
+                }
+            });
+        let divider = ui.separator().rect.center().y;
         let tabs = [
             (Tab::Departures, "Departures"),
             (Tab::Text, "Custom text"),
-            (Tab::Clock, "Clock"),
-            (Tab::Audio, "Announcements"),
             (Tab::Pixels, "Pixels"),
+            (Tab::Clock, "Clock"),
+            (Tab::Audio, "Audio"),
             (Tab::View, "Display"),
             (Tab::Demo, "Demo"),
         ];
         ui.horizontal_wrapped(|ui| {
-            if ui.available_width() < 840. {
-                choice(ui, "tab", &mut self.tab, &tabs, 146.);
+            if ui.available_width() < 805. {
+                choice(ui, "tab", &mut self.tab, &tabs, 134.);
             } else {
                 for (tab, name) in tabs {
+                    if matches!(tab, Tab::Clock | Tab::Demo) {
+                        ui.separator();
+                    }
                     let active = self.tab == tab;
                     let text =
                         RichText::new(name)
                             .strong()
                             .color(if active { ORANGE } else { LIGHT });
-                    if ui
-                        .add(Button::new(text).fill(if active {
-                            Color32::from_gray(52)
-                        } else {
-                            Color32::TRANSPARENT
-                        }))
-                        .clicked()
-                    {
+                    let button = ui.add(Button::new(text).frame_when_inactive(false));
+                    if active {
+                        ui.painter().hline(
+                            button.rect.x_range(),
+                            divider,
+                            Stroke::new(2_f32, ORANGE),
+                        );
+                    }
+                    if button.clicked() {
                         self.tab = tab;
                     }
                 }
@@ -261,53 +311,21 @@ impl App {
                     {
                         self.controls = false;
                     }
-                    if let Some(a) = &self.audio {
-                        let name = if a.code.len() > 2 {
-                            "Sequence"
-                        } else {
-                            &a.code
-                        };
-                        ui.label(RichText::new(format!("Playing  {name}")).color(MUTED))
-                            .on_hover_text(&a.code);
-                    }
                     if self.platform.mode != Mode::Service
-                        && ui.button("Return to service").clicked()
+                        && ui
+                            .button(if ui.available_width() < 120. {
+                                "Back"
+                            } else {
+                                "Return to service"
+                            })
+                            .on_hover_text("Resume the selected source")
+                            .clicked()
                     {
                         self.platform.mode = Mode::Service;
                     }
                 },
             );
         });
-        ui.separator();
-        match self.tab {
-            Tab::Departures => self.departures(ui),
-            Tab::Text => self.text(ui),
-            Tab::Clock => self.clock(ui),
-            Tab::Audio => self.audio(ui),
-            Tab::Pixels => self.pixels(ui),
-            Tab::View => self.view(ui),
-            Tab::Demo => {
-                demo_title(ui);
-                ui.horizontal_wrapped(|ui| {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if self.demo_path.is_some() && action(ui, "Play demo") {
-                        self.execute(ui.ctx(), Command::Demo(None));
-                        self.controls = self.demo.is_none();
-                    }
-                    ui.hyperlink_to(
-                        "Get the demo on Pouët",
-                        "https://www.pouet.net/prod.php?which=61659",
-                    );
-                    label(
-                        ui,
-                        "Drop the release ZIP, demo.hex, or BIN file onto the sign to play.",
-                    );
-                });
-                if !self.demo_error.is_empty() {
-                    ui.colored_label(ORANGE, &self.demo_error);
-                }
-            }
-        }
     }
 
     fn demo_controls(&mut self, ui: &mut Ui) {
@@ -356,15 +374,11 @@ impl App {
                 });
                 ui.monospace(time(demo::DURATION));
                 ui.separator();
-                if let Ok(audio) = &player.audio {
-                    label(ui, "Volume");
-                    if ui
-                        .add(Slider::new(&mut self.volume, 0.0..=1.0).show_value(false))
-                        .changed()
-                        && let Err(error) = audio.set_volume(self.volume)
-                    {
-                        eprintln!("Could not set demo volume ({error})");
-                    }
+                if let Ok(audio) = &player.audio
+                    && slider(ui, "Volume", &mut self.volume).changed()
+                    && let Err(error) = audio.set_volume(self.volume)
+                {
+                    eprintln!("Could not set demo volume ({error})");
                 }
                 ui.button("Stop demo").clicked()
             })
@@ -378,8 +392,8 @@ impl App {
     fn source_controls(&mut self, ui: &mut Ui) {
         let manual = self.platform.source.is_loop();
         let live = self.platform.source.is_hsl();
-        ui.horizontal_wrapped(|ui| {
-            if ui.selectable_label(manual, "Departure loop").clicked() && !manual {
+        section(ui, "Source", |ui| {
+            if ui.selectable_label(manual, "Loop").clicked() && !manual {
                 self.show_loop();
             }
             let hsl_label = if cfg!(target_arch = "wasm32") {
@@ -410,19 +424,13 @@ impl App {
                 }
             }
             if self.platform.source.is_hsl() {
-                if ui.available_size_before_wrap().x < 400. {
-                    ui.end_row();
-                } else {
-                    ui.separator();
-                }
-                metro_platform(ui, &mut self.hsl_platform);
+                ui.separator();
                 ui.hyperlink_to("© HSL · CC BY 4.0", "https://www.hsl.fi/en/opendata");
             }
         });
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Source::NowPlaying(music) = &mut self.platform.source {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Player");
+            section(ui, "Player", |ui| {
                 ComboBox::from_id_salt("music_player")
                     .width(220.)
                     .truncate()
@@ -442,15 +450,14 @@ impl App {
                     });
                 label(ui, music.status());
             });
-            label(
-                ui,
-                "The minutes panel shows elapsed time above track length when available.",
-            );
             return;
         }
         if let Source::Hsl(live) = &mut self.platform.source {
             let mut layout = live.station.layout();
-            ui.horizontal_wrapped(|ui| {
+            section(ui, "Station", |ui| {
+                metro_platform(ui, &mut self.hsl_platform);
+            });
+            section(ui, "Layout", |ui| {
                 ui.selectable_value(&mut layout, LiveLayout::Bilingual, "Bilingual");
                 ui.selectable_value(&mut layout, LiveLayout::TwoDepartures, "Two departures");
                 if ui.available_size_before_wrap().x < 215. {
@@ -458,10 +465,10 @@ impl App {
                 } else {
                     ui.separator();
                 }
-                label(ui, "Four-car train");
+                ui.label("4 cars")
+                    .on_hover_text("The train flashes during the last minute.");
                 ui.selectable_value(&mut live.station.right, false, "Left");
                 ui.selectable_value(&mut live.station.right, true, "Right");
-                label(ui, "Flashes during the last minute.   ·   Helsinki time");
             });
             live.select(self.hsl_platform, layout);
             let count = if layout == LiveLayout::TwoDepartures {
@@ -474,40 +481,36 @@ impl App {
             }
             let now = Utc::now().timestamp();
             for train in live.feed.trains.iter().take(count) {
-                ui.horizontal_wrapped(|ui| {
-                    let arrival = DateTime::from_timestamp(train.arrival, 0)
-                        .unwrap()
-                        .with_timezone(&Helsinki);
-                    ui.label(
-                        RichText::new(arrival.format("%H:%M:%S").to_string())
-                            .monospace()
-                            .color(ORANGE),
-                    );
-                    ui.strong(&train.destination);
-                    let seconds = train.arrival - now;
-                    if seconds >= 3600 {
-                        label(
-                            ui,
-                            &format!("in {} h {} min", seconds / 3600, seconds / 60 % 60),
-                        );
-                    } else if seconds > 0 {
-                        label(
-                            ui,
-                            &format!("in {} min {:02} s", seconds / 60, seconds % 60),
-                        );
-                    } else {
-                        label(ui, "Due");
-                    }
-                    ui.separator();
-                    label(
-                        ui,
-                        if train.realtime {
-                            "Live prediction"
+                section(
+                    ui,
+                    if train.realtime { "Live" } else { "Scheduled" },
+                    |ui| {
+                        let arrival = DateTime::from_timestamp(train.arrival, 0)
+                            .unwrap()
+                            .with_timezone(&Helsinki);
+                        ui.label(
+                            RichText::new(arrival.format("%H:%M:%S").to_string())
+                                .monospace()
+                                .color(ORANGE),
+                        )
+                        .on_hover_text("Helsinki time");
+                        ui.strong(&train.destination);
+                        let seconds = train.arrival - now;
+                        if seconds >= 3600 {
+                            label(
+                                ui,
+                                &format!("in {} h {} min", seconds / 3600, seconds / 60 % 60),
+                            );
+                        } else if seconds > 0 {
+                            label(
+                                ui,
+                                &format!("in {} min {:02} s", seconds / 60, seconds % 60),
+                            );
                         } else {
-                            "Timetable"
-                        },
-                    );
-                });
+                            label(ui, "Due");
+                        }
+                    },
+                );
             }
             if let Some((source, error)) = live.feed.error() {
                 ui.colored_label(ORANGE, format!("{source} unavailable · retrying"))
@@ -526,7 +529,7 @@ impl App {
         let previous = s.active().clone();
         let mut restart = false;
         let mut announce = None;
-        ui.horizontal_wrapped(|ui| {
+        section(ui, "Departure", |ui| {
             let title = |i: usize| {
                 let msg = &p.bank[i];
                 format!("{:02}   {}", msg.number, msg.text[0].trim())
@@ -536,7 +539,8 @@ impl App {
                 Content::Custom(_) => "Custom text".into(),
             };
             ComboBox::from_id_salt("message")
-                .width(231.)
+                .width(216.)
+                .truncate()
                 .height(148.)
                 .selected_text(current)
                 .show_ui(ui, |ui| {
@@ -574,10 +578,10 @@ impl App {
                     }
                 });
             ui.checkbox(&mut service.show_time, "Minutes");
-            ui.checkbox(&mut service.blink, "Blink on arrival")
+            ui.checkbox(&mut service.blink, "Blink")
                 .on_hover_text("Flash the train symbol during the last minute");
         });
-        ui.horizontal_wrapped(|ui| {
+        section(ui, "Playback", |ui| {
             let seconds = p.remaining.ceil() as u32;
             ui.label(
                 RichText::new(format!("{:02}:{:02}", seconds / 60, seconds % 60))
@@ -602,7 +606,7 @@ impl App {
                 62.,
             );
             ui.separator();
-            label(ui, &format!("Loop   {} / {}", s.current + 1, s.list.len()));
+            label(ui, &format!("{} / {}", s.current + 1, s.list.len()));
             if ui.button("Previous").clicked() {
                 s.step(-1);
                 restart = true;
@@ -751,7 +755,7 @@ impl App {
             Clock::Manual { speed, .. } => speed,
             _ => 0.,
         };
-        ui.horizontal_wrapped(|ui| {
+        section(ui, "Time", |ui| {
             let system = if self.live_track().is_some() {
                 "Helsinki time"
             } else {
@@ -796,8 +800,7 @@ impl App {
                 }
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            label(ui, "Dial speed");
+        section(ui, "Speed", |ui| {
             for (value, name) in [
                 (0., "Stopped"),
                 (1., "1×"),
@@ -816,15 +819,11 @@ impl App {
                     };
                 }
             }
-            label(
-                ui,
-                "The hands advance once a minute, independently of departures.",
-            );
         });
     }
 
     fn audio(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
+        section(ui, "Recordings", |ui| {
             for phrase in PHRASES {
                 if ui
                     .button(phrase.name)
@@ -834,9 +833,14 @@ impl App {
                     self.play(phrase);
                 }
             }
+        });
+        section(ui, "Playback", |ui| {
             if ui
                 .button("Play all")
-                .on_hover_text("Run the speech ROM’s alphabetical directory (@A+.A)")
+                .on_hover_text(format!(
+                    "Play the directory alphabetically (@A+.A) · {}",
+                    crate::speech::version()
+                ))
                 .clicked()
             {
                 let output = crate::speech::gsp::Gsp::default().send(b"@A+.A").unwrap();
@@ -858,42 +862,48 @@ impl App {
             {
                 self.audio = None;
             }
-        });
-        ui.horizontal_wrapped(|ui| {
-            label(ui, "Volume");
-            if ui
-                .add(Slider::new(&mut self.volume, 0.0..=1.0).show_value(false))
-                .changed()
+            ui.separator();
+            if slider(ui, "Volume", &mut self.volume).changed()
                 && let Some(audio) = &self.audio
                 && let Err(e) = audio.set_volume(self.volume)
             {
                 self.audio_error = e;
             }
-            let in_loop = self.platform.source.is_loop();
-            let s = &mut self.platform.schedule;
-            if in_loop {
-                ui.checkbox(&mut s.announce, "Auto announce");
-                ui.add(DragValue::new(&mut s.lead).range(1..=99));
-                label(ui, "seconds before arrival");
-            }
-            if !self.audio_error.is_empty() {
-                ui.colored_label(ORANGE, &self.audio_error);
-            } else if !in_loop {
-                label(
-                    ui,
-                    "Automatic announcements are available in the departure loop.",
-                );
-            } else if s.active().phrase(&self.platform.bank).is_none() {
-                label(ui, "No recording for this message");
-            } else {
-                label(ui, crate::speech::version());
+            if let Some(a) = &self.audio {
+                let name = if a.code.len() > 2 {
+                    "Sequence"
+                } else {
+                    &a.code
+                };
+                ui.label(RichText::new(format!("Playing  {name}")).color(ORANGE))
+                    .on_hover_text(&a.code);
             }
         });
+        if self.platform.source.is_loop() {
+            let s = &mut self.platform.schedule;
+            section(ui, "Loop", |ui| {
+                ui.checkbox(&mut s.announce, "Auto announce");
+                ui.add(DragValue::new(&mut s.lead).range(1..=99).suffix(" s"));
+                label(ui, "before arrival");
+                if s.announce && s.active().phrase(&self.platform.bank).is_none() {
+                    label(ui, "No recording for this message");
+                }
+            });
+        }
+        if !self.audio_error.is_empty() {
+            ui.colored_label(ORANGE, &self.audio_error);
+        }
     }
 
     fn pixels(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            if action(ui, "Draw on sign") {
+        #[cfg(target_arch = "wasm32")]
+        let clipboard = web_sys::window().unwrap().is_secure_context();
+        #[cfg(not(target_arch = "wasm32"))]
+        let clipboard = true;
+        section(ui, "Direct", |ui| {
+            if ui.add(primary("Draw"))
+                .on_hover_text("Draw directly on the LCDs. Left draws, right erases. Hold Shift for individual segments. Esc finishes drawing.")
+                .clicked() {
                 if self.platform.mode != Mode::Artwork {
                     self.platform.art = self.platform.frame();
                 }
@@ -913,10 +923,6 @@ impl App {
                 self.platform.art = frame;
                 self.platform.mode = Mode::Artwork;
             }
-            #[cfg(target_arch = "wasm32")]
-            let clipboard = web_sys::window().unwrap().is_secure_context();
-            #[cfg(not(target_arch = "wasm32"))]
-            let clipboard = true;
             if ui
                 .add_enabled(clipboard, Button::new("Copy bits"))
                 .on_disabled_hover_text("Copying requires HTTPS or localhost")
@@ -926,9 +932,10 @@ impl App {
                 ui.ctx()
                     .copy_text(format!("frame {}", self.platform.frame().bits()));
             }
-            ui.separator();
+        });
+        section(ui, "Modem", |ui| {
             if ui
-                .button("Via modem")
+                .button("Send")
                 .on_hover_text("Approximate this picture with three text writes on the front face")
                 .clicked()
             {
@@ -944,14 +951,8 @@ impl App {
             {
                 ui.ctx().copy_text(self.platform.frame().packet_script());
             }
-            label(ui, "Drop a 120 × 16 PNG, black on white.");
         });
-        if self.image_error.is_empty() {
-            label(
-                ui,
-                "Left draws, right erases. Hold Shift to edit individual segments. Esc finishes drawing. F1 opens controls.",
-            );
-        } else {
+        if !self.image_error.is_empty() {
             ui.colored_label(ORANGE, &self.image_error);
         }
     }
@@ -986,7 +987,7 @@ impl App {
     }
 
     fn view(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
+        section(ui, "Layout", |ui| {
             let old = self.appearance.layout;
             choice(
                 ui,
@@ -1006,7 +1007,7 @@ impl App {
                     self.resize(ui.ctx());
                 }
             }
-            ui.checkbox(&mut self.appearance.info_left, "Minutes left");
+            ui.checkbox(&mut self.appearance.info_left, "Time on left");
             if let Some(track) = self.live_track() {
                 label(ui, &format!("Raide {track} Spår"));
             } else {
@@ -1023,9 +1024,9 @@ impl App {
                     126.,
                 );
             }
-            label(ui, "Light");
-            ui.add(Slider::new(&mut self.appearance.light, 0.0..=1.0).show_value(false));
-            ui.separator();
+            slider(ui, "Light", &mut self.appearance.light);
+        });
+        section(ui, "Controller", |ui| {
             for (name, mode) in [
                 ("Blank", Mode::Blank),
                 ("All on", Mode::All),
@@ -1035,35 +1036,6 @@ impl App {
                     self.platform.mode = mode;
                     self.controls = false;
                 }
-            }
-            if ui.button("Full reset…").clicked() {
-                self.confirm_reset = true;
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                if ui.button("Smaller").clicked() {
-                    self.width = (self.width - 100.).max(900.);
-                    self.resize(ui.ctx());
-                }
-                if ui.button("Larger").clicked() {
-                    self.width = (self.width + 100.).min(3600.);
-                    self.resize(ui.ctx());
-                }
-                if ui.button("Fullscreen").on_hover_text("F11").clicked() {
-                    toggle_fullscreen(ui.ctx());
-                }
-                if ui.checkbox(&mut self.pinned, "Always on top").changed() {
-                    let level = if self.pinned {
-                        egui::WindowLevel::AlwaysOnTop
-                    } else {
-                        egui::WindowLevel::Normal
-                    };
-                    ui.ctx()
-                        .send_viewport_cmd(ViewportCommand::WindowLevel(level));
-                }
-                ui.separator();
             }
             if ui
                 .button("Wait for modem")
@@ -1087,15 +1059,39 @@ impl App {
             ) {
                 ui.checkbox(&mut self.platform.rear, "Rear face");
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                ui.separator();
-                if ui.button("Minimise").clicked() {
-                    ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
-                }
-                if ui.button("Quit").clicked() {
-                    ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-                }
+            ui.separator();
+            if ui.button("Reset…").clicked() {
+                self.confirm_reset = true;
+            }
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        section(ui, "Window", |ui| {
+            if ui.button("Smaller").clicked() {
+                self.width = (self.width - 100.).max(900.);
+                self.resize(ui.ctx());
+            }
+            if ui.button("Larger").clicked() {
+                self.width = (self.width + 100.).min(3600.);
+                self.resize(ui.ctx());
+            }
+            if ui.button("Fullscreen").on_hover_text("F11").clicked() {
+                toggle_fullscreen(ui.ctx());
+            }
+            if ui.checkbox(&mut self.pinned, "Always on top").changed() {
+                let level = if self.pinned {
+                    egui::WindowLevel::AlwaysOnTop
+                } else {
+                    egui::WindowLevel::Normal
+                };
+                ui.ctx()
+                    .send_viewport_cmd(ViewportCommand::WindowLevel(level));
+            }
+            ui.separator();
+            if ui.button("Minimise").clicked() {
+                ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
+            }
+            if ui.button("Quit").clicked() {
+                ui.ctx().send_viewport_cmd(ViewportCommand::Close);
             }
         });
     }

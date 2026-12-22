@@ -8,7 +8,7 @@ All addresses are hexadecimal. Timings come from emulation.
 
 ## Try it
 
-Open **F1 → Announcements**. **Play all** plays the directory alphabetically. **ROM cycle** plays each recording twice in storage order. **Stop** ends playback. Starting a new sound interrupts the previous one.
+Open **F1 → Audio**. **Play all** plays the directory alphabetically. **ROM cycle** plays each recording twice in storage order. **Stop** ends playback. Starting a new sound interrupts the previous one.
 
 Build with `cargo build --release --locked`. Run these examples one at a time to queue three phrases, play the directory from `S`, select Mellunmäki, and run one automatic cycle.
 
