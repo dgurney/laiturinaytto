@@ -93,17 +93,23 @@ impl Memory for Board {
     }
 }
 
-#[cfg_attr(
-    target_arch = "wasm32",
-    expect(
-        dead_code,
-        reason = "Only the CLI accepts serial and parallel commands"
-    )
-)]
 pub enum Input {
     Serial(Vec<u8>),
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(dead_code, reason = "Only the CLI selects a parallel input")
+    )]
     Parallel(u8),
     Cycle,
+}
+
+impl Input {
+    pub fn serial(value: &str) -> Result<Self, String> {
+        if value.is_empty() || value.len() > 128 || !value.is_ascii() {
+            return Err("Supply 1 to 128 ASCII bytes for the speech unit".into());
+        }
+        Ok(Self::Serial(value.as_bytes().to_vec()))
+    }
 }
 
 #[derive(Clone)]
@@ -148,20 +154,43 @@ impl Gsp {
         Ok(unit.board.output)
     }
 
+    pub fn in_directory(&self) -> bool {
+        // The ROM sets bit 2 at FBA7 before the prompt and clears it at FB66 on Esc.
+        self.board.ram[0x6a] & 0x04 != 0
+    }
+
     pub fn send(&mut self, bytes: &[u8]) -> Result<Output, &'static str> {
         for &byte in bytes {
-            self.board.ram[0x12] = byte;
-            self.board.ram[0x11] |= 0x80;
-            // A masked SCI event wakes SLP without stacking an interrupt.
-            if self.board.ram[0x11] & 0x10 != 0 && !self.cpu.registers().cc.irq_inhibit() {
-                self.interrupt(VEC_SCI);
-            }
-            if let Err(error) = self.run_until(None) {
-                *self = Self::default();
-                return Err(error);
-            }
+            self.receive(byte)?;
         }
         Ok(std::mem::take(&mut self.board.output))
+    }
+
+    /// The live receiver masks serial input at F890 as soon as playback starts.
+    pub fn send_until_playback(&mut self, bytes: &[u8]) -> Result<(Output, usize), &'static str> {
+        let mut received = 0;
+        for &byte in bytes {
+            self.receive(byte)?;
+            received += 1;
+            if !self.board.output.samples.is_empty() {
+                break;
+            }
+        }
+        Ok((std::mem::take(&mut self.board.output), received))
+    }
+
+    fn receive(&mut self, byte: u8) -> Result<(), &'static str> {
+        self.board.ram[0x12] = byte;
+        self.board.ram[0x11] |= 0x80;
+        // A masked SCI event wakes SLP without stacking an interrupt.
+        if self.board.ram[0x11] & 0x10 != 0 && !self.cpu.registers().cc.irq_inhibit() {
+            self.interrupt(VEC_SCI);
+        }
+        if let Err(error) = self.run_until(None) {
+            *self = Self::default();
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn interrupt(&mut self, vector: u16) {
@@ -282,12 +311,15 @@ mod tests {
         let reply = unit.send(b"+A").unwrap();
         assert_eq!(reply.samples.len(), 245212);
         assert_eq!(reply.recording().unwrap().code, "IK KP MM RL S1 VS");
+        assert!(unit.in_directory());
         assert_eq!(unit.send(b"\x1b").unwrap().serial, b"\r \r:");
+        assert!(!unit.in_directory());
         assert_eq!(unit.send(b"@E-.").unwrap().serial, b"@E-.");
         assert_eq!(
             unit.send(b"@A+.S").unwrap().recording().unwrap().code,
             "S1 VS"
         );
+        assert!(unit.in_directory());
     }
 
     #[test]

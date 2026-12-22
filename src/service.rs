@@ -307,7 +307,7 @@ impl Platform {
             Content::Custom(_) => 0,
         };
         Packet::departure_with_speech(
-            number,
+            [number; 2],
             self.minutes(),
             service.train,
             self.flashing(),
@@ -338,6 +338,10 @@ impl Platform {
             }
             tape.resize(tape.len().max(84) + 12, 0);
         }
+    }
+
+    pub fn modem_sign(&self) -> &Machine {
+        self.link.as_ref().unwrap_or_else(|| Machine::initial())
     }
 
     pub fn direct(&mut self) -> &mut Machine {
@@ -410,7 +414,6 @@ impl Platform {
         self.custom_text = Some(ModemText::Countdown);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn take_reply(&mut self) -> Option<Result<Vec<u8>, &'static str>> {
         self.link.as_mut()?.take_reply()
     }

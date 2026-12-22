@@ -22,7 +22,7 @@ const ORANGE: Color32 = Color32::from_rgb(255, 132, 67);
 const LIGHT: Color32 = Color32::from_rgb(245, 242, 231);
 const MUTED: Color32 = Color32::from_rgb(180, 184, 184);
 const DARK: Color32 = Color32::from_rgb(23, 24, 24);
-const TRAINS: [&str; 7] = [
+pub(crate) const TRAINS: [&str; 7] = [
     "No symbol",
     "2 cars · left",
     "2 cars · middle",
@@ -31,13 +31,13 @@ const TRAINS: [&str; 7] = [
     "4 cars · right",
     "6 cars",
 ];
-const FONTS: [(char, &str); 4] = [
+pub(crate) const FONTS: [(char, &str); 4] = [
     ('0', "Automatic"),
     ('n', "Normal"),
     ('s', "Spaced"),
     ('b', "Capitals"),
 ];
-const ALIGN: [(char, &str); 4] = [
+pub(crate) const ALIGN: [(char, &str); 4] = [
     ('l', "Left"),
     ('m', "Centre"),
     ('r', "Right"),
@@ -138,7 +138,7 @@ fn demo_title(ui: &mut Ui) {
         .on_hover_text("sooda · Assembly 2013 · Real Wild · Teensy++ 2.0");
 }
 
-fn primary(text: &str) -> Button<'static> {
+pub fn primary(text: &str) -> Button<'static> {
     Button::new(RichText::new(text).color(DARK).strong()).fill(ORANGE)
 }
 
@@ -146,7 +146,7 @@ fn action(ui: &mut Ui, text: &str) -> bool {
     ui.add(primary(text)).clicked()
 }
 
-fn choice<T: Copy + PartialEq>(
+pub(crate) fn choice<T: Copy + PartialEq>(
     ui: &mut Ui,
     id: &str,
     current: &mut T,
@@ -200,7 +200,7 @@ fn metro_platform(ui: &mut Ui, current: &mut hsl::Platform) {
     }
 }
 
-fn numeric(ui: &mut Ui, value: &mut u8, max: u8) -> bool {
+pub(crate) fn numeric(ui: &mut Ui, value: &mut u8, max: u8) -> bool {
     ui.add(
         DragValue::new(value)
             .range(0..=max)
@@ -974,10 +974,14 @@ impl App {
                 self.play(output.recording().unwrap());
             }
             if ui
-                .add_enabled(self.audio.is_some(), Button::new("Stop"))
+                .add_enabled(
+                    self.audio.is_some()
+                        || matches!(self.speech_status(), crate::serial::SpeechStatus::Busy(_)),
+                    Button::new("Stop"),
+                )
                 .clicked()
             {
-                self.audio = None;
+                self.stop_audio();
             }
             ui.separator();
             if slider(ui, "Volume", &mut self.volume).changed()
@@ -1180,7 +1184,7 @@ impl App {
                 ui.checkbox(&mut self.platform.rear, "Rear face");
             }
             ui.separator();
-            if ui.button("Show serial output").clicked() {
+            if ui.button("Serial console").clicked() {
                 self.monitor.open(ui.ctx());
                 self.controls = false;
             }

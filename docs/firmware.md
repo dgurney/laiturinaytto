@@ -29,7 +29,8 @@ sign=target/release/laiturinaytto
 
 Close the window to continue. Each launch starts with a fresh message bank and uses a simulated serial link.
 
-- In the window, `--packet`, `--read`, and `--stdin` share one session.
+- Open **F1 → Display → Serial console → Modem**. Choose **Write text**, **Departure**, **Clear rows**, or **Store message** to build a packet. Watch the preview change as you edit the fields. **Send** transmits the packet and **Edit raw** lets you change individual bytes.
+- To try the commands below, choose **Raw packet**. For each `packet` line, send just the body after the space. For `read`, click **Read**. The console shares its controller with `--packet`, `--read`, and `--stdin`.
 - `--probe` runs the same ROMs without a window or sound device. It reads one instruction per line and exits at the end of input.
 
 Try a two-minute departure to Mellunmäki. Read its status, let a minute pass, then ask for the last departure.
@@ -246,7 +247,9 @@ Both text rows always go to the front (`0CCB` and `0D09`). The face byte control
 
 ## Reading the controller
 
-Write `S` or `L` to select a reply, then issue `read`. Multiple `--packet` and `--read` flags share a session. The window prints replies to standard output.
+In the modem console, **Read status** and **Last departure** each send the selector and request the reply. In **Text** view the **Modem reply** line explains the status codes or departure fields alongside the bytes.
+
+For manual control, write `S` or `L` to select a reply, then issue `read`. Multiple `--packet` and `--read` flags share a session. The window prints replies to standard output.
 
 ```sh
 "$sign" --packet 0200400E02062323MM30 --packet 0200400S --read \

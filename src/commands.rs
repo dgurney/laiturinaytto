@@ -124,10 +124,7 @@ fn speech_input(value: &str) -> Result<Input, String> {
         },
         ("cycle", "") => Ok(Input::Cycle),
         ("esc", "") => Ok(Input::Serial(vec![0x1b])),
-        _ if !value.is_empty() && value.len() <= 128 && value.is_ascii() => {
-            Ok(Input::Serial(value.as_bytes().to_vec()))
-        }
-        _ => Err("Supply 1 to 128 ASCII bytes for the speech unit".into()),
+        _ => Input::serial(value),
     }
 }
 

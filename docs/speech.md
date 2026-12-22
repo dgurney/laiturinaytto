@@ -20,7 +20,7 @@ sign=target/release/laiturinaytto
 "$sign" --gsp cycle
 ```
 
-Use `--probe` to see replies and sample counts without a window or sound device. The `gsp` lines share a serial session. Only `select` and `cycle` start fresh units. The display controller has its own separate speech unit.
+Use `--probe` to see replies and sample counts without a window or sound device. It runs each command to completion without waiting for real-time playback. The `gsp` lines share a serial session. Only `select` and `cycle` start fresh units. The display controller has its own separate speech unit.
 
 ```sh
 "$sign" --probe <<'EOF'
@@ -48,7 +48,7 @@ For spoken departures, the sign counts down the whole minutes in the command. Th
 
 **Announce** and **A** resend the current departure with speech enabled. With **Auto announce** off, the station follows it with a silent departure to prevent repeats. Allow time for transmission and drawing. The speech unit can miss a request while busy.
 
-Open **F1 → Display → Show serial output** to watch the exchange. For Mellunmäki, look for `MM30` in the modem packet. The display then sends `@E+.`, waits for the `:` prompt, and sends `.MM.`. The individual **Audio** buttons and `say` let you preview a phrase directly over the speech unit’s serial link without changing the displayed departure.
+Open **F1 → Display → Serial console** to watch the exchange. For Mellunmäki, look for `MM30` in the modem packet. The display then sends `@E+.`, waits for the `:` prompt, and sends `.MM.`. The individual **Audio** buttons and `say` let you preview a phrase directly over the speech unit’s serial link without changing the displayed departure.
 
 ## What the station can ask for
 
@@ -105,7 +105,13 @@ EOF
 
 ## Direct serial commands
 
+In **F1 → Display → Serial console**, choose **Speech** and enter the commands below without the `gsp` prefix. Press **Enter** or **Send** to transmit exactly what you typed. The console and `--gsp` share one speech unit, separate from the one attached to the display.
+
 Use uppercase codes. Separate words with a space, carriage return (CR), or line feed (LF). End the last word with `.`, `,`, `!`, `?`, `;`, or `:` to start playback. `RL KP.` plays two phrases in order. Even one extra space matters. `RL .` gives silence on the Helsinki unit.
+
+The speech firmware disables serial input during playback. The console and `gsp` commands in the running app observe the same busy period, timed from the number of samples at 8 kHz. Send `RL KP.` to play both announcements. With `RL.KP.`, the first dot starts playback and the unit ignores `KP.`. The log marks dropped bytes **Ignored (busy)**. This includes Escape and reset commands. The unit never queues them for later. Wait for the countdown to finish or use **Audio → Stop** to end playback and accept input immediately.
+
+Try **Speech → Examples → 20 × IK** to fill the queue with Itäkeskus announcements. Playback lasts about 109 seconds. Use **Audio → Stop** to cut it short. Once the unit is ready, **21 × IK** triggers the ROM bug. The console logs the reset, and you can send `IK.` immediately to hear the unit respond again. If you’re in the directory, click **Send Esc** first.
 
 The queue at `00D5–00FC` holds **20 two-byte slots**. The routine at `F52D` stores a level for each slot starting at `00C0`. Twenty copies of `S1` produced 871,800 audio bytes. A 21st phrase hits a ROM stack bug, and replaying a missing fallback (`@F+.XX.@R.`) causes runaway playback. In both cases, the emulator stops execution and resets the unit; see [input fuzzing](fuzzing.md) for reproductions and traces.
 
@@ -123,11 +129,11 @@ The queue at `00D5–00FC` holds **20 two-byte slots**. The routine at `F52D` st
 
 ### Using the directory
 
-In `@E+.@A-.A`, `@E+.` enables echo, `@A-.` opens the silent directory with a version banner and prompt, and the final `A` is a keypress. Directory keys need no dot.
+In `@E+.@A-.A`, `@E+.` enables echo, `@A-.` opens the silent directory with a version banner and prompt, and the final `A` is a keypress. The `>` prompt means the unit is still in **Directory mode**. It treats each character in `RL KP.` as a separate key and prints more listings. Click **Send Esc** to return to the `:` prompt, then send `RL KP.` to play both phrases.
 
 - Press an initial to list entries from that letter onwards. The search at `FBF7` skips `@` commands. `A` lists `IK KP MM RL S1 VS`, `K` starts at `KP`, and `S` gives `S1 VS`.
 - `+` turns sound on and `-` silences it. `/` changes the formatting of multi-word entries, which the Helsinki bank lacks.
-- Press Escape (`gsp esc`) to return to the parser.
+- On the command line, use `gsp esc` to leave the directory.
 
 ## Two standalone boot programs
 

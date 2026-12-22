@@ -277,7 +277,7 @@ pub struct Machine {
 }
 
 impl Machine {
-    fn initial() -> &'static Self {
+    pub fn initial() -> &'static Self {
         static BOOT: OnceLock<Machine> = OnceLock::new();
         BOOT.get_or_init(|| Self::power_on(true, None))
     }
@@ -311,11 +311,34 @@ impl Machine {
             .clone()
     }
 
+    pub fn stored_rows(&self) -> [[Option<&[u8]>; 100]; 2] {
+        let bank = &self.board.memory[0xc000..0xe000];
+        let records = bank.get(text_records(bank)).unwrap_or_default();
+        let mut rows = [[None; 100]; 2];
+        // The ROM appends revisions and recalls the newest match for each row and key.
+        for record in records.split(|&b| b == 2) {
+            if let [
+                row @ b'1'..=b'2',
+                b'B',
+                tens @ b'0'..=b'9',
+                ones @ b'0'..=b'9',
+                text @ ..,
+            ] = record
+            {
+                let id = (tens - b'0') * 10 + (ones - b'0');
+                if id != 0 {
+                    rows[(row - b'1') as usize][id as usize] = Some(text);
+                }
+            }
+        }
+        rows
+    }
+
     pub fn for_loop() -> (Self, Vec<Message>) {
         let mut sign = Self::boot();
         let mut bank = messages();
         // E finds only the newest 08. Give older pairs unused keys in this sign's copy.
-        let mut rows = sign.board.memory[0xc000..0xe000][text_records()]
+        let mut rows = sign.board.memory[0xc000..0xe000][text_records(TEXT)]
             .split_mut(|&b| b == 2)
             .collect::<Vec<_>>();
         let revisions = bank
@@ -547,7 +570,6 @@ impl Machine {
         self.board.lcd.face(rear)
     }
 
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub fn take_reply(&mut self) -> Option<Result<Vec<u8>, &'static str>> {
         self.board.modem.replies.pop_front()
     }
@@ -560,13 +582,15 @@ pub struct Message {
     pub text: [String; 2],
 }
 
-fn text_records() -> std::ops::Range<usize> {
-    let end = u16::from_le_bytes([TEXT[4], TEXT[5]]) as usize - 0xc000;
-    17..end
+fn text_records(bank: &[u8]) -> std::ops::Range<usize> {
+    let end = u16::from_le_bytes([bank[4], bank[5]]);
+    17..end.saturating_sub(0xc000) as usize
 }
 
 pub fn messages() -> Vec<Message> {
-    let records = TEXT[text_records()].split(|&b| b == 2).collect::<Vec<_>>();
+    let records = TEXT[text_records(TEXT)]
+        .split(|&b| b == 2)
+        .collect::<Vec<_>>();
     records
         .as_chunks::<2>()
         .0
@@ -576,20 +600,7 @@ pub fn messages() -> Vec<Message> {
             Message {
                 number,
                 loop_key: number,
-                text: std::array::from_fn(|i| {
-                    pair[i][4..]
-                        .iter()
-                        .map(|&b| match b {
-                            b'[' => 'Ä',
-                            b'\\' => 'Ö',
-                            b']' => 'Å',
-                            b'{' => 'ä',
-                            b'|' => 'ö',
-                            b'}' => 'å',
-                            _ => b as char,
-                        })
-                        .collect()
-                }),
+                text: std::array::from_fn(|i| decode_text(&pair[i][4..])),
             }
         })
         .collect()
@@ -598,6 +609,26 @@ pub fn messages() -> Vec<Message> {
 fn glyph(byte: u8) -> &'static [u8] {
     let at = 0x6800 + 24 * usize::from(byte);
     &PROGRAM[at..at + 24]
+}
+
+pub fn decode_text(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .filter(|&&b| !matches!(b, 0x19 | 0x1a))
+        .map(|&b| match b {
+            b'[' => 'Ä',
+            b'\\' => 'Ö',
+            b']' => 'Å',
+            b'^' => 'Ü',
+            b'{' => 'ä',
+            b'|' => 'ö',
+            b'}' => 'å',
+            b'~' => 'ü',
+            0x60 => 'é',
+            0x7f => '█',
+            _ => b as char,
+        })
+        .collect()
 }
 
 fn encode(c: char) -> u8 {
@@ -738,10 +769,6 @@ impl Machine {
 #[derive(Clone)]
 pub enum Packet {
     Write(Vec<u8>),
-    #[cfg_attr(
-        all(target_arch = "wasm32", not(test)),
-        expect(dead_code, reason = "Only the CLI requests modem replies")
-    )]
     Read,
 }
 
@@ -816,11 +843,11 @@ impl Packet {
     }
 
     pub fn departure(number: u8, minutes: u8, train: u8, blink: bool) -> Self {
-        Self::departure_with_speech(number, minutes, train, blink, None)
+        Self::departure_with_speech([number; 2], minutes, train, blink, None)
     }
 
     pub fn departure_with_speech(
-        number: u8,
+        [upper, lower]: [u8; 2],
         minutes: u8,
         train: u8,
         blink: bool,
@@ -829,7 +856,7 @@ impl Packet {
         let symbol = u8::from(blink) * 10 + train;
         let (code, suffix) = phrase.map_or(("00", "00"), |p| (p.code, "30"));
         Self::Write(
-            format!("0200400E{minutes:02}{symbol:02}{number:02}{number:02}{code}{suffix}")
+            format!("0200400E{minutes:02}{symbol:02}{upper:02}{lower:02}{code}{suffix}")
                 .into_bytes(),
         )
     }

@@ -22,8 +22,12 @@ use chrono_tz::Europe::Helsinki;
 use controls::Tab;
 use eframe::egui::{self, Color32, Key};
 use face::{Appearance, Face};
+use serial::Request;
 use service::{Clock, Custom, Mode, Platform, Schedule, Source};
-use speech::{Phrase, Playback, Recording, gsp::Gsp};
+use speech::{
+    Phrase, Playback, Recording,
+    gsp::{Gsp, Input, Output},
+};
 use web_time::{Duration, Instant};
 #[cfg(not(target_arch = "wasm32"))]
 use {
@@ -83,6 +87,7 @@ struct App {
     demo_error: String,
     audio: Option<Playback>,
     gsp: Gsp,
+    speech_busy_until: Instant,
     monitor: serial::Monitor,
     audio_error: String,
     image_error: String,
@@ -129,6 +134,7 @@ impl App {
             volume: settings.volume,
             audio: None,
             gsp: Gsp::default(),
+            speech_busy_until: Instant::now(),
             monitor: Default::default(),
             audio_error: String::new(),
             image_error: String::new(),
@@ -184,6 +190,69 @@ impl App {
         let output = Gsp::default().send(command).unwrap();
         self.platform.serial.direct(command, &output.serial);
         self.play(output.recording().unwrap());
+    }
+
+    fn send_serial(&mut self, request: Request) {
+        match request {
+            Request::Modem(packet) => {
+                self.demo = None;
+                self.platform.direct().transmit(packet);
+            }
+            Request::Query(selector) => {
+                self.demo = None;
+                let link = self.platform.direct();
+                link.transmit(selector);
+                link.transmit(machine::Packet::Read);
+            }
+            Request::Speech(input) => match self.speech_output(input) {
+                Ok(output) => {
+                    if let Some(recording) = output.recording() {
+                        self.play(recording);
+                    }
+                }
+                Err(error) => self.platform.serial.error(error),
+            },
+        }
+    }
+
+    fn speech_status(&self) -> serial::SpeechStatus {
+        let remaining = self
+            .speech_busy_until
+            .saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            serial::SpeechStatus::Busy(remaining)
+        } else if self.gsp.in_directory() {
+            serial::SpeechStatus::Directory
+        } else {
+            serial::SpeechStatus::Ready
+        }
+    }
+
+    fn speech_output(&mut self, input: Input) -> Result<Output, &'static str> {
+        let Input::Serial(bytes) = input else {
+            return self.gsp.execute(input);
+        };
+        let log = &mut self.platform.serial;
+        if Instant::now() < self.speech_busy_until {
+            log.ignored(&bytes);
+            return Ok(Output::default());
+        }
+        let (output, received) = self.gsp.send_until_playback(&bytes).inspect_err(|_| {
+            log.direct(&bytes, &[]);
+        })?;
+        log.direct(&bytes[..received], &output.serial);
+        log.ignored(&bytes[received..]);
+        if !output.samples.is_empty() {
+            let duration =
+                Duration::from_secs_f64(output.samples.len() as f64 / speech::RATE as f64);
+            self.speech_busy_until = Instant::now() + duration;
+        }
+        Ok(output)
+    }
+
+    fn stop_audio(&mut self) {
+        self.audio = None;
+        self.speech_busy_until = Instant::now();
     }
 
     fn play(&mut self, recording: Recording) {
@@ -300,23 +369,15 @@ impl App {
             Command::Packet(packet) => self.platform.direct().transmit(packet),
             Command::Marquee(frames) => self.platform.direct().repeat(frames),
             Command::Rear(rear) => self.platform.rear = rear,
-            Command::Gsp(input) => {
-                let output = match input {
-                    speech::gsp::Input::Serial(bytes) => self.gsp.send(&bytes).inspect(|output| {
-                        self.platform.serial.direct(&bytes, &output.serial);
-                    }),
-                    other => self.gsp.execute(other),
-                };
-                match output {
-                    Ok(output) => {
-                        print!("{output}");
-                        if let Some(recording) = output.recording() {
-                            self.play(recording);
-                        }
+            Command::Gsp(input) => match self.speech_output(input) {
+                Ok(output) => {
+                    print!("{output}");
+                    if let Some(recording) = output.recording() {
+                        self.play(recording);
                     }
-                    Err(error) => eprintln!("{error}"),
                 }
-            }
+                Err(error) => eprintln!("{error}"),
+            },
             Command::Frame(frame) => {
                 self.platform.art = *frame;
                 self.platform.mode = Mode::Artwork;
@@ -339,7 +400,7 @@ impl App {
                 self.draft = text;
             }
             Command::Say(p) => self.preview_phrase(p),
-            Command::Stop => self.audio = None,
+            Command::Stop => self.stop_audio(),
             Command::Clock(clock) => self.clock = clock,
             Command::Pause(p) => {
                 if let Mode::SmoothScroll { paused } = &mut self.platform.mode {
@@ -390,9 +451,6 @@ impl App {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn handle_input(&mut self, ctx: &egui::Context) {
-        while let Some(reply) = self.platform.take_reply() {
-            commands::print_reply(reply);
-        }
         // Limit the work per frame even when a pipe has a continuous producer.
         for _ in 0..8 {
             let Some(cmd) = self.input.as_ref().and_then(|input| input.try_recv().ok()) else {
@@ -524,6 +582,11 @@ impl eframe::App for App {
         {
             self.play(recording);
         }
+        while let Some(reply) = self.platform.take_reply() {
+            self.platform.serial.reply(&reply);
+            #[cfg(not(target_arch = "wasm32"))]
+            commands::print_reply(reply);
+        }
         self.handle_input(ctx);
         if !self.confirm_reset {
             self.keys(ctx);
@@ -600,7 +663,10 @@ impl eframe::App for App {
                     self.overlay(ctx);
                 }
             });
-        self.monitor.show(ctx, &mut self.platform.serial);
+        let speech = self.speech_status();
+        if let Some(request) = self.monitor.show(ctx, &mut self.platform, speech) {
+            self.send_serial(request);
+        }
         if self.confirm_reset && self.reset_dialog(ctx) {
             self.full_reset(ctx);
             if self.persist

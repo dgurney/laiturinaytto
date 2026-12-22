@@ -117,11 +117,20 @@ target/release/laiturinaytto --export-audio ./announcements
 
 ## Original controller
 
-Choose **F1 → Display → Show serial output** to see the bytes the display controller reads and writes on its modem and speech ports. The monitor opens in a separate desktop window or over the sign on the web. It keeps the last 512 lines while closed. Switch between **Text** and **Hex**, or use **Copy all** to copy the current format.
+Open **F1 → Display → Serial console** to watch the sign’s two serial ports and send commands. The console opens in a separate desktop window or over the sign on the web. Choose **Examples** to fill the input, edit it if you like, then press **Enter** or **Send**.
 
-Try **Display → Boot** to see the display send `@E+.` and read `\r` from the speech unit. **Custom text → Show text** sends modem packets. Press **A** on a departure with an announcement to see the display request the phrase. **Host** marks commands sent directly to the speech unit by the **Audio** recording buttons, **Play all**, `say`, or `--gsp`.
+| Port | Try |
+| --- | --- |
+| **Modem** | In **Write text**, pick a row, type `Helsinki`, and press **Enter**. Try **Departure** to choose a destination, minutes, train, and announcement. Click **Read status** or **Last departure** and look for **Modem reply** in the log. |
+| **Speech** | Send `RL KP.` to play two announcements. Send `@E+.@A-.A` to open the [speech directory](docs/speech.md#using-the-directory), then `K` to list entries starting at KP. Click **Send Esc** before sending another phrase. |
 
-The [six station commands](docs/firmware.md) use a simulated 600 baud link. The emulator keeps message edits in memory and never opens a physical serial port.
+**Modem** previews the [packet](docs/firmware.md) as you change the controls. Click **Send** to transmit it to the original controller at 600 baud. **Edit raw** opens the generated packet for manual changes. You can also choose **Raw packet** and type the body without the `packet` prefix. **Return to service** in the controls resumes the selected program.
+
+Use **Clear rows** to blank a row or the whole sign. **Store message** saves one row at a time for this session. In **Departure**, choose **Upper ID** and **Lower ID** independently. Each dropdown shows the latest text stored for that row and ID. Storing a message selects its ID for that row only. Use `00` to leave a row blank. For example, set **Upper ID** to `50` and **Lower ID** to `00` to show only the upper text stored under `50`.
+
+**Speech** sends ASCII directly to a separate speech unit without changing the display. It shares a session with `--gsp`. Spaces matter, and **Send** adds no line ending. While the unit speaks, the console shows the time remaining and marks dropped input **Ignored (busy)**. Wait for playback to finish or use **Audio → Stop** before sending another command. **Host** marks direct speech traffic, including previews from **Audio** and `say`.
+
+The log keeps the last 512 lines even while closed. **Text** and **Hex** change how the log appears and how **Copy all** formats it. Try **Display → Boot** to see the display send `@E+.` and read `\r` from its speech unit. Both links are simulated. The emulator never opens a physical serial port.
 
 | F1 tab | What to try |
 | --- | --- |
