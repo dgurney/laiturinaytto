@@ -15,6 +15,29 @@ fn seconds(sign: &Machine) -> f64 {
 }
 
 #[test]
+fn offscreen_scroll_tiles_match_the_controller() {
+    for font in ['0', 'n', 's', 'b'] {
+        for text in [
+            "Tervetuloa ",
+            "Café ÅÄÖ",
+            "WWW/-HELLO",
+            "éé 123",
+            "A\tB",
+            "",
+        ] {
+            let tile = Machine::scroll_tile(text, font);
+            for row in 0..2 {
+                assert_eq!(
+                    tile,
+                    Machine::boot().text(row, text, font, 'l'),
+                    "{font} {text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn accent_spacing_preserves_the_glyph_and_raw_packets() {
     let mut sign = Machine::boot();
     let plain = sign.text(1, " Cecile Corbel", '0', 'l');

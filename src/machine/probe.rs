@@ -1,5 +1,5 @@
 //! Run controller experiments in simulated time, without a display or sound device.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(test, not(target_arch = "wasm32")))]
 use super::Packet;
 use super::{CPU_HZ, Display, Machine};
 use crate::speech::Recording;
@@ -12,6 +12,12 @@ use crate::{
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{self, BufRead, Error, Write};
 use std::sync::OnceLock;
+
+#[cfg(any(test, not(target_arch = "wasm32")))]
+pub(super) fn send(sign: &mut Machine, packet: Packet) {
+    sign.transmit(packet);
+    sign.run_pending(u64::MAX);
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Serial {
@@ -223,7 +229,7 @@ fn writes(
         if let Packet::Write(body) = &packet {
             writeln!(out, "packet {}", body.escape_ascii())?;
         }
-        trace(sign, out, |sign| sign.send(packet))?;
+        trace(sign, out, |sign| send(sign, packet))?;
     }
     Ok(())
 }
@@ -255,7 +261,7 @@ pub fn run(input: impl BufRead, out: &mut impl Write) -> io::Result<()> {
             writeln!(out, "frame {}", sign.face(rear).bits())?;
         } else {
             match commands::parse(&line).map_err(Error::other)? {
-                Command::Packet(packet) => trace(&mut sign, out, |sign| sign.send(packet))?,
+                Command::Packet(packet) => trace(&mut sign, out, |sign| send(sign, packet))?,
                 Command::Marquee(frames) => writes(&mut sign, out, frames)?,
                 Command::Image { path, modem: true } => {
                     let frame = Display::from_png(&path, false).map_err(Error::other)?;

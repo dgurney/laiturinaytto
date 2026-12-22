@@ -255,6 +255,28 @@ impl Machine {
         Self::initial().clone()
     }
 
+    pub fn for_loop() -> (Self, Vec<Message>) {
+        let mut sign = Self::boot();
+        let mut bank = messages();
+        // E finds only the newest 08. Give older pairs unused keys in this sign's copy.
+        let mut rows = sign.board.memory[0xc000..0xe000][text_records()]
+            .split_mut(|&b| b == 2)
+            .collect::<Vec<_>>();
+        let revisions = bank
+            .iter_mut()
+            .zip(rows.as_chunks_mut::<2>().0)
+            .rev()
+            .filter(|(message, _)| message.number == 8);
+        for (key, (message, pair)) in (81..).zip(revisions.skip(1)) {
+            message.loop_key = key;
+            let digits = key.to_string();
+            for row in pair {
+                row[2..4].copy_from_slice(digits.as_bytes());
+            }
+        }
+        (sign, bank)
+    }
+
     pub fn boot_duration() -> f64 {
         Self::initial().board.cycles as f64 / CPU_HZ as f64
     }
@@ -352,7 +374,7 @@ impl Machine {
     pub fn wait_for_modem(&mut self) {
         // Stop queued writes and the marquee, keeping the sign's message bank.
         self.queued.clear();
-        self.send(Packet::parse("0200400N").unwrap());
+        self.transmit(Packet::parse("0200400N").unwrap());
     }
 
     pub fn fallback_active(&self) -> bool {
@@ -396,10 +418,9 @@ impl Machine {
         }
     }
 
-    /// The editor needs the finished image, including for off-screen marquee tiles.
+    #[cfg(test)]
     pub fn send(&mut self, packet: Packet) {
-        self.transmit(packet);
-        self.run_pending(u64::MAX);
+        probe::send(self, packet);
     }
 
     /// Run pending transfers without advancing the controller while idle.
@@ -475,32 +496,41 @@ impl Machine {
 #[derive(Clone, Debug)]
 pub struct Message {
     pub number: u8,
+    pub loop_key: u8,
     pub text: [String; 2],
 }
 
-pub fn messages() -> Vec<Message> {
+fn text_records() -> std::ops::Range<usize> {
     let end = u16::from_le_bytes([TEXT[4], TEXT[5]]) as usize - 0xc000;
-    let records = TEXT[17..end].split(|&b| b == 2).collect::<Vec<_>>();
+    17..end
+}
+
+pub fn messages() -> Vec<Message> {
+    let records = TEXT[text_records()].split(|&b| b == 2).collect::<Vec<_>>();
     records
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|pair| Message {
-            number: (pair[0][2] - b'0') * 10 + pair[0][3] - b'0',
-            text: std::array::from_fn(|i| {
-                pair[i][4..]
-                    .iter()
-                    .map(|&b| match b {
-                        b'[' => 'Ä',
-                        b'\\' => 'Ö',
-                        b']' => 'Å',
-                        b'{' => 'ä',
-                        b'|' => 'ö',
-                        b'}' => 'å',
-                        _ => b as char,
-                    })
-                    .collect()
-            }),
+        .map(|pair| {
+            let number = (pair[0][2] - b'0') * 10 + pair[0][3] - b'0';
+            Message {
+                number,
+                loop_key: number,
+                text: std::array::from_fn(|i| {
+                    pair[i][4..]
+                        .iter()
+                        .map(|&b| match b {
+                            b'[' => 'Ä',
+                            b'\\' => 'Ö',
+                            b']' => 'Å',
+                            b'{' => 'ä',
+                            b'|' => 'ö',
+                            b'}' => 'å',
+                            _ => b as char,
+                        })
+                        .collect()
+                }),
+            }
         })
         .collect()
 }
@@ -583,28 +613,34 @@ impl Machine {
         self.display().clone()
     }
 
-    // Resume after the modem has delivered a T command, before decoding its selectors.
+    // Offscreen measurements and the modified sign use the ROM's text routine directly.
+    fn text_renderer(text: &[u8], font: char, align: char) -> Self {
+        const DRAW_TEXT: u16 = 0x0b31;
+        const PAYLOAD: usize = 0xbc93;
+        let mut sign = Self::boot();
+        sign.cpu.registers_mut().pc = DRAW_TEXT;
+        sign.board.memory[0xbc8b..0xbc8d].copy_from_slice(b"12"); // Front, upper row
+        sign.board.memory[0xbc90] = font as u8;
+        sign.board.memory[0xbc91] = align as u8;
+        sign.board.memory[PAYLOAD..PAYLOAD + text.len()].copy_from_slice(text);
+        sign.board.memory[PAYLOAD + text.len()] = 3; // ETX
+        sign
+    }
+
+    pub fn scroll_tile(text: &str, font: char) -> Line {
+        let mut sign = Self::text_renderer(&encode_line(text, font, 'l'), font, 'l');
+        const DRAWN: u16 = 0x0bdb;
+        while sign.cpu.registers().pc != DRAWN {
+            sign.step();
+        }
+        sign.display().lines[0]
+    }
+
     fn layout(text: &[u8], font: char, align: char) -> TextLayout {
-        static LAYOUT: OnceLock<Machine> = OnceLock::new();
-        const SELECT_FONT: u16 = 0x0b68;
-        const TEXT_BUFFER: usize = 0xbd0a;
         const END_OF_TEXT: u16 = 0x4a23;
         const DRAW_PROPORTIONAL: u16 = 0x58a6;
         const DRAW_FIXED: u16 = 0x58ac;
-        let mut sign = LAYOUT
-            .get_or_init(|| {
-                let mut sign = Self::boot();
-                sign.transmit(Packet::Write(b"120000lTX".to_vec()));
-                while sign.cpu.registers().pc != SELECT_FONT {
-                    sign.step();
-                }
-                sign
-            })
-            .clone();
-        sign.board.memory[0xbc90] = font as u8;
-        sign.board.memory[0xbc91] = align as u8;
-        sign.board.memory[TEXT_BUFFER..TEXT_BUFFER + text.len()].copy_from_slice(text);
-        sign.board.memory[TEXT_BUFFER + text.len()] = 0;
+        let mut sign = Self::text_renderer(text, font, align);
         loop {
             match sign.cpu.registers().pc {
                 END_OF_TEXT => return TextLayout::Complete,
@@ -632,6 +668,7 @@ impl Machine {
         }
     }
 
+    #[cfg(test)]
     pub fn text(&mut self, row: usize, text: &str, font: char, align: char) -> Line {
         self.send(Packet::text(row, text, font, align));
         self.display().lines[row]

@@ -1,6 +1,6 @@
 use crate::{
     live::Live,
-    machine::{self, Display, Line, Machine, Message, Packet},
+    machine::{self, Display, Machine, Message, Packet},
     speech::{Phrase, Recording},
 };
 use chrono::{Local, Timelike};
@@ -217,7 +217,6 @@ pub struct Platform {
     link: Option<Machine>,
     custom_text: Option<ModemText>,
     pub rear: bool,
-    custom_lines: Option<[Line; 2]>,
     pub art: Display,
     ticker: [Vec<u32>; 2],
     motion: f64,
@@ -226,7 +225,7 @@ pub struct Platform {
 
 impl Platform {
     pub fn new(mut schedule: Schedule) -> Self {
-        let bank = machine::messages();
+        let (machine, bank) = Machine::for_loop();
         if schedule.list.is_empty()
             || schedule.current >= schedule.list.len()
             || schedule.list.iter().any(|s| {
@@ -244,18 +243,16 @@ impl Platform {
             remaining: schedule.active().duration(),
             schedule,
             source: Source::Loop,
-            machine: Machine::boot(),
+            machine,
             link: None,
             custom_text: None,
             rear: false,
-            custom_lines: None,
             art: Display::default(),
             mode: Mode::Boot(0.),
             ticker: Default::default(),
             motion: 0.,
             announced: false,
         };
-        platform.prepare_lines();
         platform.machine.transmit(platform.departure());
         platform
     }
@@ -265,10 +262,7 @@ impl Platform {
         self.mode = Mode::Service;
         self.remaining = self.schedule.active().duration();
         self.announced = false;
-        self.prepare_lines();
-        // Editing or selecting a preset explicitly skips startup and playback delay.
-        self.machine = Machine::boot();
-        self.machine.send(self.departure());
+        self.machine.set_departure(self.departure());
     }
 
     fn minutes(&self) -> u8 {
@@ -287,30 +281,15 @@ impl Platform {
     fn departure(&self) -> Packet {
         let service = self.schedule.active();
         let number = match service.content {
-            Content::Stored(i) => self.bank[i].number,
+            Content::Stored(i) => self.bank[i].loop_key,
             Content::Custom(_) => 0,
         };
         Packet::departure(number, self.minutes(), service.train, self.flashing())
     }
 
-    fn prepare_lines(&mut self) {
-        self.custom_lines = None;
-        if let Content::Stored(i) = self.schedule.active().content {
-            let message = &self.bank[i];
-            // Several revisions of 08 are present. E only finds the newest.
-            if message.number == 8 {
-                let mut renderer = Machine::boot();
-                self.custom_lines = Some(std::array::from_fn(|row| {
-                    renderer.text(row, &message.text[row], '0', 'l')
-                }));
-            }
-        }
-    }
-
     pub fn start_scroll(&mut self, text: &Custom) {
         self.mode = Mode::SmoothScroll { paused: false };
         self.motion = 0.;
-        let mut renderer = Machine::boot();
         for (row, line) in text.lines.iter().enumerate() {
             let tape = &mut self.ticker[row];
             tape.clear();
@@ -321,7 +300,7 @@ impl Platform {
             let chars = line.chars().collect::<Vec<_>>();
             for part in chars.chunks(14) {
                 let run = part.iter().collect::<String>();
-                let rendered = renderer.text(row, &run, text.font, 'l');
+                let rendered = Machine::scroll_tile(&run, text.font);
                 let end = rendered.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1);
                 tape.extend_from_slice(&rendered[..end]);
                 tape.extend(std::iter::repeat_n(
@@ -350,7 +329,7 @@ impl Platform {
             return None;
         }
         let link = self.link.as_ref().unwrap();
-        (!link.fallback_active()).then(|| link.elapsed() as u64)
+        (!link.busy() && !link.fallback_active()).then(|| link.elapsed() as u64)
     }
 
     pub fn send_image(&mut self, frame: &Display) {
@@ -493,7 +472,6 @@ impl Platform {
             }
             self.remaining = self.schedule.active().duration();
             self.announced = false;
-            self.prepare_lines();
         }
         self.remaining -= elapsed;
         if changed || old_minutes != self.minutes() {
@@ -549,11 +527,7 @@ impl Platform {
                     Source::NowPlaying(music) => return music.display(),
                     Source::Loop => {}
                 }
-                let mut result = self.machine.display().clone();
-                if let Some(lines) = self.custom_lines {
-                    result.lines = lines;
-                }
-                result
+                self.machine.display().clone()
             }
             Mode::SmoothScroll { .. } => {
                 let mut result = Display::default();
@@ -618,9 +592,13 @@ mod tests {
             ..Default::default()
         });
         p.restart();
+        p.machine.advance_pending(3.);
         let service = p.frame();
+        assert_ne!(service, Display::default());
         p.rear = true;
         p.wait_for_modem();
+        assert_eq!(p.modem_wait_seconds(), None);
+        p.advance(2.);
         assert_eq!(p.modem_wait_seconds(), Some(0));
         assert_eq!(p.frame(), Display::default());
         p.advance(150.);
@@ -628,8 +606,16 @@ mod tests {
         assert_eq!(p.frame(), Display::default());
         p.advance(3.);
         assert_eq!(p.modem_wait_seconds(), None);
-        assert_eq!(p.frame(), Machine::boot().departure(1, 0, 0));
+        let fallback = Machine::boot().departure(1, 0, 0);
+        assert_eq!(p.frame(), fallback);
         p.wait_for_modem();
+        p.advance(0.5);
+        assert_eq!(p.frame(), fallback);
+        assert_eq!(p.modem_wait_seconds(), None);
+        p.advance(0.5);
+        assert_eq!(p.frame().lines, [[0; 96], fallback.lines[1]]);
+        p.advance(1.);
+        assert_eq!(p.frame(), Display::default());
         assert_eq!(p.modem_wait_seconds(), Some(0));
         p.mode = Mode::Service;
         assert_eq!(p.modem_wait_seconds(), None);
@@ -834,6 +820,52 @@ mod tests {
     }
 
     #[test]
+    fn manual_switch_uses_the_modem_even_when_paused() {
+        let mut p = Platform::new(Schedule {
+            list: vec![Service::default(), ruoholahti_service()],
+            paused: true,
+            ..Default::default()
+        });
+        p.advance(Machine::boot_duration() + 3.);
+        let original = p.frame();
+        assert_eq!(original, Machine::boot().departure(5, 0, 0));
+        p.next(1);
+        p.advance(0.5);
+        assert_eq!(p.frame(), original);
+        p.advance(2.);
+        assert_eq!(p.frame(), Machine::boot().departure(11, 2, 6));
+        assert_eq!(p.remaining, 150.);
+        p.next(-1);
+        p.advance(2.5);
+        assert_eq!(p.frame(), original);
+    }
+
+    #[test]
+    fn message_08_revisions_redraw_over_the_modem() {
+        let mut p = Platform::new(Schedule::default());
+        p.advance(Machine::boot_duration() + 3.);
+        let mut renderer = Machine::boot();
+        for (i, message) in machine::messages().iter().enumerate() {
+            if message.number != 8 {
+                continue;
+            }
+            let previous = p.frame();
+            p.schedule.edit().content = Content::Stored(i);
+            p.restart();
+            p.advance(0.5);
+            assert_eq!(p.frame(), previous);
+            p.advance(2.);
+            for (row, text) in message.text.iter().enumerate() {
+                assert_eq!(
+                    p.frame().lines[row],
+                    renderer.text(row, text, '0', 'l'),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn countdown_blink_and_voice() {
         let mut p = Platform::new(Schedule {
             list: vec![ruoholahti_service()],
@@ -939,7 +971,9 @@ mod tests {
             ..Default::default()
         });
         p.restart();
+        p.machine.advance_pending(3.);
         let service = p.frame();
+        assert_ne!(service, Display::default());
         p.start_scroll(&Custom {
             lines: ["Tervetuloa ".repeat(5), "Välkommen ".repeat(5)],
             ..Default::default()

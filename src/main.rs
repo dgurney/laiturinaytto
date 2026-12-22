@@ -755,7 +755,9 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = App::new(Settings::default(), false);
         app.execute(&ctx, commands::parse("show 12 3:15 6").unwrap());
+        app.platform.advance(3.);
         let service = app.platform.frame();
+        assert_ne!(service, machine::Display::default());
         let schedule = app.platform.schedule.list.clone();
         app.execute(&ctx, commands::parse("scroll Helsinki|Kamppi").unwrap());
         assert!(app.tab == Tab::SmoothScroll && app.platform.moving());
@@ -770,7 +772,7 @@ mod tests {
         app.show_service();
         assert!(!app.platform.has_scroll());
         assert!(app.platform.schedule.list == schedule);
-        assert_eq!(app.platform.remaining, 195.);
+        assert_eq!(app.platform.remaining, 192.);
         assert_eq!(app.platform.frame(), service);
     }
 
