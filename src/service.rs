@@ -176,6 +176,12 @@ impl Source {
     }
 }
 
+enum ModemText {
+    Still { retry: Option<[Packet; 3]> },
+    Scroll,
+    Countdown,
+}
+
 pub struct Platform {
     pub bank: Vec<Message>,
     pub schedule: Schedule,
@@ -184,6 +190,7 @@ pub struct Platform {
     pub mode: Mode,
     machine: Machine,
     link: Option<Machine>,
+    custom_text: Option<ModemText>,
     pub rear: bool,
     custom_lines: Option<[Line; 2]>,
     pub art: Display,
@@ -213,6 +220,7 @@ impl Platform {
             source: Source::Loop,
             machine: Machine::boot(),
             link: None,
+            custom_text: None,
             rear: false,
             custom_lines: None,
             art: Display::default(),
@@ -305,6 +313,7 @@ impl Platform {
     }
 
     pub fn direct(&mut self) -> &mut Machine {
+        self.custom_text = None;
         self.mode = Mode::Direct;
         self.link.get_or_insert_with(Machine::with_speech)
     }
@@ -331,11 +340,33 @@ impl Platform {
         }
     }
 
+    pub fn showing_custom_text(&self) -> bool {
+        self.mode == Mode::Direct && self.custom_text.is_some()
+    }
+
+    pub fn modem_text(&mut self, text: &Custom) {
+        self.rear = false;
+        let writes = [
+            Packet::text(0, &text.lines[0], text.font, text.alignment),
+            Packet::text(1, &text.lines[1], text.font, text.alignment),
+            // T can leave a previous countdown and train on the front auxiliary panels.
+            Packet::Write(b"3200400N".to_vec()),
+        ];
+        // After a departure the ROM can acknowledge a write and then skip it.
+        let retry = self.link.is_some().then(|| writes.clone());
+        let link = self.direct();
+        for packet in writes {
+            link.transmit(packet);
+        }
+        self.custom_text = Some(ModemText::Still { retry });
+    }
+
     pub fn modem_scroll(&mut self, text: &Custom, fine: bool) {
         self.rear = false;
         let link = self.direct();
         link.transmit(Packet::text(1, &text.lines[1], text.font, text.alignment));
         link.repeat(Packet::marquee(&text.lines[0], fine));
+        self.custom_text = Some(ModemText::Scroll);
     }
 
     pub fn modem_countdown(&mut self, lines: &[String; 2]) {
@@ -348,6 +379,7 @@ impl Platform {
             link.transmit(Packet::text(row, line, '0', 'l'));
         }
         link.transmit(Packet::Write(b"0200400S00".to_vec()));
+        self.custom_text = Some(ModemText::Countdown);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -381,7 +413,20 @@ impl Platform {
             dt = time - Machine::boot_duration();
         }
         if matches!(self.mode, Mode::Direct | Mode::WaitingForModem) {
-            return self.link.as_mut().unwrap().advance(dt);
+            let link = self.link.as_mut().unwrap();
+            let recording = link.advance(dt);
+            if let Some(ModemText::Still { retry }) = &mut self.custom_text
+                && !link.busy()
+            {
+                if let Some(writes) = retry.take() {
+                    for packet in writes {
+                        link.transmit(packet);
+                    }
+                } else if link.elapsed() >= 120. {
+                    link.transmit(Packet::Write(b"0200400S".to_vec()));
+                }
+            }
+            return recording;
         }
         match &mut self.source {
             Source::Hsl(live) => {
@@ -574,6 +619,40 @@ mod tests {
     }
 
     #[test]
+    fn still_text_arrives_one_row_at_a_time_and_preserves_service() {
+        let mut p = Platform::new(Schedule::default());
+        p.restart();
+        p.advance(5.);
+        let service = p.frame();
+        let remaining = p.remaining;
+        p.rear = true;
+        let text = Custom {
+            lines: ["Café".into(), "Helsinki".into()],
+            font: 's',
+            alignment: 'r',
+            ..Default::default()
+        };
+        p.modem_text(&text);
+        assert!(p.mode == Mode::Direct && !p.rear);
+        p.advance(0.5);
+        assert_eq!(p.frame(), Display::default());
+
+        let mut reference = Machine::boot();
+        let top = reference.text(0, "Café", 's', 'r');
+        p.advance(1.);
+        assert_eq!(p.frame().lines, [top, [0; 96]]);
+        p.advance(2.);
+        assert_eq!(
+            p.frame().lines,
+            [top, reference.text(1, "Helsinki", 's', 'r')]
+        );
+        assert!(!p.link.as_ref().unwrap().busy());
+        p.mode = Mode::Service;
+        assert_eq!(p.frame(), service);
+        assert_eq!(p.remaining, remaining);
+    }
+
+    #[test]
     fn custom_modem_buttons_use_the_same_front_sign() {
         let text = Custom {
             lines: ["Café Helsinki".into(), "Kamppi".into()],
@@ -603,6 +682,69 @@ mod tests {
             assert_eq!(p.frame().info, reference.departure(0, minute, 6).info);
             assert_eq!(p.advance(60.), None);
         }
+    }
+
+    #[test]
+    fn still_text_uses_a_short_keepalive_without_resending_the_rows() {
+        let mut p = Platform::new(Schedule::default());
+        p.modem_text(&Custom::default());
+        p.advance(5.);
+        let message = p.frame();
+        assert_ne!(message, Display::default());
+
+        for _ in 0..5 {
+            p.advance(120.);
+            assert!(p.link.as_ref().unwrap().busy());
+            // A status command finishes in 0.76 s. Rewriting the rows takes over 2 s.
+            p.advance(1.);
+            assert!(!p.link.as_ref().unwrap().busy());
+            assert_eq!(p.frame(), message);
+        }
+    }
+
+    #[test]
+    fn still_text_replaces_a_marquee_until_the_next_station_command() {
+        let mut p = Platform::new(Schedule::default());
+        let text = Custom::default();
+        p.modem_scroll(&text, false);
+        p.advance(4.);
+        p.modem_text(&text);
+        p.advance(5.);
+        p.advance(5.);
+        assert!(!p.link.as_ref().unwrap().busy());
+        let mut reference = Machine::boot();
+        let top = reference.text(0, &text.lines[0], text.font, text.alignment);
+        assert_eq!(p.frame().lines[0], top);
+
+        p.direct().transmit(Packet::text(0, "Next", '0', 'l'));
+        p.advance(125.);
+        assert!(!p.link.as_ref().unwrap().busy());
+        p.advance(5.);
+        assert_eq!(p.frame().lines[0], reference.text(0, "Next", '0', 'l'));
+    }
+
+    #[test]
+    fn still_text_clears_the_countdown_and_an_omitted_row() {
+        let mut p = Platform::new(Schedule::default());
+        p.modem_countdown(&Custom::default().lines);
+        p.advance(8.);
+        assert_ne!(p.frame().info, [0; 48]);
+        assert_ne!(p.frame().lines[1], [0; 96]);
+
+        p.modem_text(&Custom {
+            lines: ["Closed".into(), String::new()],
+            ..Default::default()
+        });
+        // At this phase the controller drops the lower write after acknowledging it.
+        p.advance(3.);
+        assert_ne!(p.frame().lines[1], [0; 96]);
+        p.advance(4.);
+        let mut expected = Display::default();
+        expected.lines[0] = Machine::boot().text(0, "Closed", '0', 'm');
+        assert_eq!(p.frame(), expected);
+        p.advance(120.);
+        p.advance(65.);
+        assert_eq!(p.frame(), expected);
     }
 
     #[test]

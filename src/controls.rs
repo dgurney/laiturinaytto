@@ -48,6 +48,7 @@ const ALIGN: [(char, &str); 4] = [
 pub enum Tab {
     Departures,
     Text,
+    SmoothScroll,
     Clock,
     Audio,
     Pixels,
@@ -243,6 +244,7 @@ impl App {
             .show(ui, |ui| match self.tab {
                 Tab::Departures => self.departures(ui),
                 Tab::Text => self.text(ui),
+                Tab::SmoothScroll => self.smooth_scroll(ui),
                 Tab::Clock => self.clock(ui),
                 Tab::Audio => self.audio(ui),
                 Tab::Pixels => self.pixels(ui),
@@ -269,6 +271,7 @@ impl App {
         let tabs = [
             (Tab::Departures, "Departures"),
             (Tab::Text, "Custom text"),
+            (Tab::SmoothScroll, "Smooth scroll"),
             (Tab::Pixels, "Pixels"),
             (Tab::Clock, "Clock"),
             (Tab::Audio, "Audio"),
@@ -289,6 +292,15 @@ impl App {
                             .strong()
                             .color(if active { ORANGE } else { LIGHT });
                     let button = ui.add(Button::new(text).frame_when_inactive(false));
+                    let button = match tab {
+                        Tab::Text => button.on_hover_text(
+                            "Show still text, scroll the top row in steps, or run a countdown.",
+                        ),
+                        Tab::SmoothScroll => {
+                            button.on_hover_text("Scroll both rows on a modified sign.")
+                        }
+                        _ => button,
+                    };
                     if active {
                         ui.painter().hline(
                             button.rect.x_range(),
@@ -656,63 +668,89 @@ impl App {
         }
     }
 
-    fn text(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            for (i, name) in ["Top", "Bottom"].iter().enumerate() {
-                label(ui, name);
-                ui.add(
+    fn text_rows(&mut self, ui: &mut Ui) {
+        let rows = [("Top", "Swap"), ("Bottom", "Copy current")];
+        for (i, (name, button)) in rows.into_iter().enumerate() {
+            section(ui, name, |ui| {
+                let button_width = 98.;
+                let width = ui.available_width() - button_width - ui.spacing().item_spacing.x;
+                ui.add_sized(
+                    [width.max(60.), 26.],
                     egui::TextEdit::singleline(&mut self.draft.lines[i])
-                        .desired_width(305.)
                         .char_limit(512)
-                        .margin(6),
+                        .margin(5),
                 );
+                let size = [button_width, 26.];
+                if i == 0 {
+                    if ui
+                        .add_sized(size, Button::new(button))
+                        .on_hover_text("Swap the two rows")
+                        .clicked()
+                    {
+                        self.draft.lines.swap(0, 1);
+                    }
+                    return;
+                }
+                if ui
+                    .add_sized(size, Button::new(button))
+                    .on_hover_text("Copy both rows from the current departure")
+                    .clicked()
+                {
+                    self.draft = match &self.platform.schedule.active().content {
+                        Content::Stored(i) => Custom {
+                            lines: self.platform.bank[*i]
+                                .text
+                                .clone()
+                                .map(|t| t.trim().to_owned()),
+                            ..Default::default()
+                        },
+                        Content::Custom(text) => text.clone(),
+                    };
+                }
+            });
+        }
+    }
+
+    fn smooth_scroll(&mut self, ui: &mut Ui) {
+        self.text_rows(ui);
+        section(ui, "Modified sign", |ui| {
+            choice(ui, "font", &mut self.draft.font, &FONTS, 116.);
+            if ui
+                .add(primary("Start scrolling"))
+                .on_hover_text(
+                    "Scroll these rows from the beginning, bypassing the original controller.",
+                )
+                .clicked()
+            {
+                self.draft.scroll = true;
+                self.platform.schedule.edit().content = Content::Custom(self.draft.clone());
+                self.platform.restart();
+                self.controls = false;
             }
-            if ui.button("Swap").clicked() {
-                self.draft.lines.swap(0, 1);
-            }
+            label(ui, "12 columns/s");
         });
+    }
+
+    fn text(&mut self, ui: &mut Ui) {
+        self.text_rows(ui);
         let [top, bottom] = self.draft.lines.each_ref().map(|line| line.chars().count());
         let long = top.max(bottom) > Packet::TEXT_LIMIT;
-        ui.horizontal_wrapped(|ui| {
+        let limit = "Still text and countdowns allow up to 32 characters per row.";
+        section(ui, "Original sign", |ui| {
             choice(ui, "font", &mut self.draft.font, &FONTS, 116.);
-            ui.add_enabled_ui(!self.draft.scroll, |ui| {
-                choice(ui, "align", &mut self.draft.alignment, &ALIGN, 94.)
-            });
-            ui.checkbox(&mut self.draft.scroll, "Scroll");
-            if ui.button("Copy current").clicked() {
-                self.draft = match &self.platform.schedule.active().content {
-                    Content::Stored(i) => Custom {
-                        lines: self.platform.bank[*i]
-                            .text
-                            .clone()
-                            .map(|t| t.trim().to_owned()),
-                        ..Default::default()
-                    },
-                    Content::Custom(text) => text.clone(),
-                };
+            choice(ui, "align", &mut self.draft.alignment, &ALIGN, 94.);
+            if ui
+                .add_enabled(!long, primary("Show text"))
+                .on_hover_text("Send the top row, then the bottom row over the 600-baud modem.")
+                .on_disabled_hover_text(limit)
+                .clicked()
+            {
+                self.platform.modem_text(&self.draft);
+                self.controls = false;
             }
-            if long && !self.draft.scroll {
-                label(ui, "Enable scrolling for more than 32 characters.");
-            } else {
-                if action(ui, "Send to display") {
-                    self.platform.schedule.edit().content = Content::Custom(self.draft.clone());
-                    self.platform.restart();
-                    self.controls = false;
-                }
-                label(
-                    ui,
-                    if self.draft.scroll {
-                        "12 columns / second"
-                    } else {
-                        "96 columns per row"
-                    },
-                );
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            label(ui, "600 baud modem");
             ui.separator();
-            label(ui, "Scroll top by");
+            ui.label("Scroll top")
+                .on_hover_text("Original controller · 600 baud modem");
             for (fine, name) in [(false, "24 columns"), (true, "6 columns")] {
                 let ready = if bottom > Packet::TEXT_LIMIT {
                     Err("The fixed bottom row accepts up to 32 characters.")
@@ -737,7 +775,7 @@ impl App {
             ui.separator();
             if ui
                 .add_enabled(!long, Button::new("2 min countdown"))
-                .on_disabled_hover_text("Use at most 32 characters per row.")
+                .on_disabled_hover_text(limit)
                 .on_hover_text("Run the ROM timer with both rows left-aligned and a six-car train.")
                 .clicked()
             {

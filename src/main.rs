@@ -300,7 +300,8 @@ impl App {
                 );
             }
             Command::Show(n, time, train) => self.platform.select(n, time, train),
-            Command::Text(text) => {
+            Command::Text(text) if text.scroll => {
+                self.tab = Tab::SmoothScroll;
                 self.draft = text.clone();
                 let schedule = &mut self.platform.schedule;
                 schedule.list = vec![service::Service {
@@ -311,6 +312,11 @@ impl App {
                 }];
                 schedule.current = 0;
                 self.platform.restart();
+            }
+            Command::Text(text) => {
+                self.tab = Tab::Text;
+                self.platform.modem_text(&text);
+                self.draft = text;
             }
             Command::Say(p) => self.play(p),
             Command::Stop => self.audio = None,
@@ -436,7 +442,7 @@ impl App {
                 Mode::Blank
             };
         }
-        if !self.platform.source.is_loop() {
+        if self.platform.showing_custom_text() || !self.platform.source.is_loop() {
             return;
         }
         if pressed(Key::Space) {

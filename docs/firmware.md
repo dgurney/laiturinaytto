@@ -58,6 +58,10 @@ A chain updates when the controller latches its data. Each trace line shows the 
 
 ## Custom text with a live countdown
 
+For still text, **F1 → Custom text → Show text** and `--text "Top|Bottom"` send two front-face `T` writes, then `3200400N` to clear the minutes and train. An empty row still gets a write. On a previously used link, the app repeats the sequence once because the ROM can [acknowledge a write without drawing it](#why-a-command-can-appear-to-fail).
+
+After that, the app sends the status command `0200400S` every 120 seconds. This prevents the [idle screen](#changing-the-idle-screen) without redrawing the text. Another modem command stops the automatic status requests.
+
 In **F1 → Custom text**, enter two lines and click **2 min countdown**. The sign draws left-aligned text in the automatic font beside a six-car train. The button keeps speech off.
 
 This command runs the same five writes with the Mellunmäki announcement enabled. Replace `MM30` with `0000` for silence. See [departures](#departures-and-clearing) to change the time or train.
@@ -96,7 +100,7 @@ EOF
 
 ## Motion and drawing
 
-Under **F1 → Custom text → 600 baud modem**, choose **24 columns** for five capitals per step or **6 columns** for one mixed-case letter. Both buttons write the bottom line once, then scroll the top. On the command line, set the bottom row separately.
+Under **F1 → Custom text**, choose **24 columns** for five capitals per step or **6 columns** for one mixed-case letter. Both buttons write the bottom line once, then scroll the top. On the command line, set the bottom row separately.
 
 ```sh
 "$sign" --packet '22000blTSTATIC LOWER ROW' --modem-scroll 'HELSINKI METRO   SKANDI TEST'
@@ -112,7 +116,9 @@ Both options send repeated `T` writes to the upper front row over the emulated m
 
 All 27 writes for `Café Helsinki     metro` appeared on screen, averaging 1.63 seconds each. Six passes of `HELSINKI METRO   SKANDI TEST` averaged 1.77 seconds per request. The LCD latched 191 of 192 writes. See [why a draw can be skipped](#where-time-goes).
 
-The station protocol has no scroll command, pixel upload, or page flip. Transmission and rendering set the pace, independently of LCD refresh. Smooth `--scroll` (12 columns/s), `frame`, the pixel editor, and the [Assembly 2013 Teensy demo](../roms/README.md#assembly-2013-demo) bypass that protocol.
+The station protocol has no scroll command, pixel upload, or page flip. Transmission and rendering set the pace, independently of LCD refresh.
+
+**F1 → Smooth scroll** (`--scroll`) uses the ROM to draw the letters. The app then moves each nonempty row directly at 12 columns per second. This simulates what a replacement controller could display. The [Assembly 2013 demo](../roms/README.md#assembly-2013-demo) runs actual Teensy firmware. Both bypass the station protocol, as do `frame` and direct pixel editing.
 
 ### Text fields
 

@@ -12,10 +12,11 @@ pub const HELP: &str = r#"Laiturinäyttö • Helsinki metro
 
   laiturinaytto [--fullscreen] [--controls] [--width PIXELS] [--stdin]
                 [--show "11 2:30 6"] [--text "Top|Bottom"] [--clock HH:MM]
-                [--scroll "Top|Bottom"] [--say RL] [--image FILE.png]
+                [--say RL] [--image FILE.png]
   laiturinaytto [--packet BODY] [--read] [--side front|rear] [--stdin]
-  laiturinaytto --modem-scroll TEXT
-  laiturinaytto --modem-scroll-fine TEXT
+  laiturinaytto --modem-scroll TEXT      Original controller · 24-column steps
+  laiturinaytto --modem-scroll-fine TEXT Original controller · 6-column steps
+  laiturinaytto --scroll "Top|Bottom"    Modified controller · 12 columns/s
   laiturinaytto --modem-image FILE.png   Approximate a picture with T writes
   laiturinaytto --encode-image FILE.png  Print the three packet commands to stdout
   laiturinaytto --diagnostics    Run the controller's switch test
@@ -39,8 +40,8 @@ Space pauses departures, N advances, A announces, B blanks, F11 toggles fullscre
   now-playing [PLAYER]             macOS bundle ID or Linux MPRIS name, omit for automatic
   mpris [PLAYER]                   Linux alias for now-playing
   show NUMBER [MIN:SEC [TRAIN]]    EEPROM message, optional duration and symbol 0–6
-  text Top|Bottom                  Write two lines in the ROM font
-  scroll Top|Bottom                Scroll arbitrary text
+  text Top|Bottom                  Send two rows through the 600-baud modem
+  scroll Top|Bottom                Smooth scroll at 12 columns/s without the modem
   image FILE.png                   Direct LCD image, 120 × 16 black on white
   modem-image FILE.png             Fit ROM glyphs and send through the modem
   modem-scroll TEXT                Shift the upper row in 24-column steps at 600 baud
@@ -177,7 +178,11 @@ pub fn parse(input: &str) -> Result<Command, String> {
         }
         "text" | "scroll" => {
             let (top, bottom) = value.split_once('|').unwrap_or((value, ""));
-            let limit = if verb == "scroll" { 512 } else { 32 };
+            let limit = if verb == "scroll" {
+                512
+            } else {
+                Packet::TEXT_LIMIT
+            };
             if top.chars().count() > limit || bottom.chars().count() > limit {
                 return Err(format!("Maximum {limit} characters per row for {verb}"));
             }

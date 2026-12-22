@@ -75,6 +75,8 @@ Press `F1` to choose a mode or pass a flag at launch. Command-line sessions use 
 
 - **Departure loop** (default) cycles through your chosen stations and service messages. You can also scroll text, play announcements, and edit pixels. Drop a PNG onto the sign to convert it to 120 × 16.
 - **[Original controller](#original-controller)** accepts station commands (`--packet`, `--modem-scroll`, or `--modem-image`) and runs the built-in self-test (`--diagnostics`).
+- **Custom text** uses the original controller and its 600-baud modem for still text (`--text`), stepped scrolling, and a two-minute countdown.
+- **Smooth scroll** (`--scroll`) simulates a modified sign that moves both rows at 12 columns per second. It shares your draft with **Custom text**.
 - **Live HSL departures** default to Kontula platform 2. Under **Departures → HSL metro**, choose a station and a departure platform. The track decal follows your selection. Choose a bilingual display (`--live`) or two departures in Finnish (`--live-two`). HSL's GTFS and GTFS-RT feeds need no API key. The app downloads about 88 MB on first use and caches the whole metro timetable daily.
 - **Now playing** (`--now-playing`, macOS and Linux) shows the title and artist, with elapsed time and duration on the minutes panel when available. Under **Departures → Now playing → Player**, **Automatic** prefers a playing app over a paused one and keeps the current app on a tie. Choose a specific player to follow it even when paused. If it disconnects, the sign stays blank until the same player returns.
 - **Assembly 2013 demo** (`--demo FILE`) plays sooda's *[next train takes no passengers](https://www.pouet.net/prod.php?which=61659)*. Drop the release ZIP onto the sign or [load the ZIP, `demo.hex`, or converted binary](roms/README.md#assembly-2013-demo).
@@ -117,7 +119,7 @@ The [six station commands](docs/firmware.md) use a simulated 600 baud link. The 
 
 | F1 tab | What to try |
 | --- | --- |
-| **Custom text** | Scroll just the top line by **24 columns** or **6 columns** under **600 baud modem**. Use **Scroll** for smooth host-side motion. **2 min countdown** adds a timer and train. |
+| **Custom text** | **Show text** sends the top row, then the bottom row, and clears the minutes and train. **24 columns** and **6 columns** scroll only the top line. **2 min countdown** adds a timer and train. |
 | **Pixels** | **Modem → Send** approximates a [picture with three text commands](docs/firmware.md#pictures-over-the-modem). **Copy packets** puts them on the clipboard. The CLI equivalents are `--modem-image FILE.png` and `--encode-image FILE.png`. |
 | **Display** | **Wait for modem** clears the sign. A timer above the LCDs counts up until the firmware shows its [idle message](docs/firmware.md#changing-the-idle-screen) after about 2½–3 minutes. **Return to service** resumes the selected program. **Self-test** runs the hardware checks. Use **Rear face** to inspect the other output. |
 | **Audio** | **Play all** reads the directory alphabetically. **ROM cycle** plays each recording twice in storage order. |
