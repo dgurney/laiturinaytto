@@ -1,26 +1,38 @@
 //! Helsinki metro. Only the timetable is persisted. Predictions and
 //! positions have independent freshness limits and never delay the display.
 mod platform;
+#[cfg(not(target_arch = "wasm32"))]
 mod realtime;
 mod timetable;
+#[cfg(target_arch = "wasm32")]
+mod web;
+#[cfg(target_arch = "wasm32")]
+pub use web::Feed;
 
 pub use platform::{DEFAULT, PLATFORMS, Platform};
+#[cfg(not(target_arch = "wasm32"))]
 use realtime::{Positions, Update, Updates};
+#[cfg(not(target_arch = "wasm32"))]
 use std::{
     collections::HashMap,
     fs,
     thread::{self, JoinHandle},
     time::Duration,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use timetable::Timetable;
 
 const SCHEDULE: &str = "https://infopalvelut.storage.hsldev.com/gtfs/hsl.zip";
+#[cfg(not(target_arch = "wasm32"))]
 const UPDATES: &str = "https://realtime.hsl.fi/realtime/trip-updates/v2/hsl";
+#[cfg(not(target_arch = "wasm32"))]
 const POSITIONS: &str = "https://realtime.hsl.fi/realtime/vehicle-positions/v2/hsl";
 const DAY: i64 = 86400;
+const DWELL_SECONDS: i64 = 30;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct Key {
     day: String,
@@ -30,12 +42,15 @@ struct Key {
 }
 
 struct Trip {
+    #[cfg(not(target_arch = "wasm32"))]
     key: Key,
     destination: String,
     arrival: i64,
+    #[cfg(not(target_arch = "wasm32"))]
     next_stop: u32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn download(agent: &ureq::Agent, url: &str, seconds: u64) -> Result<Vec<u8>> {
     Ok(agent
         .get(url)
@@ -49,6 +64,7 @@ fn download(agent: &ureq::Agent, url: &str, seconds: u64) -> Result<Vec<u8>> {
         .read_to_vec()?)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct Download<T> {
     data: T,
@@ -57,6 +73,7 @@ struct Download<T> {
     error: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<T: Send + 'static> Download<T> {
     fn receive(&mut self, now: i64) -> bool {
         if self.pending.as_ref().is_some_and(JoinHandle::is_finished) {
@@ -99,6 +116,22 @@ pub struct Train {
     pub realtime: bool,
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+fn scheduled(trips: &[Trip], now: i64) -> Vec<Train> {
+    let first = trips.partition_point(|t| t.arrival + DWELL_SECONDS <= now);
+    trips[first..]
+        .iter()
+        .take(2)
+        .take_while(|t| t.arrival < now + DAY)
+        .map(|t| Train {
+            destination: t.destination.clone(),
+            arrival: t.arrival,
+            realtime: false,
+        })
+        .collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub struct Feed {
     platform: Platform,
     agent: ureq::Agent,
@@ -110,6 +143,7 @@ pub struct Feed {
     pub trains: Vec<Train>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for Feed {
     fn default() -> Self {
         Self {
@@ -125,6 +159,7 @@ impl Default for Feed {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Feed {
     pub fn new(platform: Platform) -> Self {
         let mut feed = Self {
@@ -252,7 +287,7 @@ impl Feed {
                     continue;
                 }
                 Some(&Update::Expected { arrival, departure }) => (arrival, departure),
-                None => (trip.arrival, trip.arrival + 30),
+                None => (trip.arrival, trip.arrival + DWELL_SECONDS),
             };
             let mut realtime = update.is_some();
             if arrival <= now + 45 {
@@ -293,6 +328,7 @@ impl Feed {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn cache_path() -> Option<std::path::PathBuf> {
     Some(
         dirs::cache_dir()?
@@ -301,7 +337,7 @@ fn cache_path() -> Option<std::path::PathBuf> {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use realtime::Prediction;
@@ -342,6 +378,24 @@ mod tests {
         feed.select(DEFAULT);
         feed.updates.data = realtime::updates(TRIP).unwrap();
         feed
+    }
+
+    #[test]
+    fn scheduled_trains_match_desktop_without_predictions() {
+        let mut feed = example();
+        feed.updates = Download::default();
+        let first = feed.trips[0].arrival;
+        let second = feed.trips[1].arrival;
+        for now in [
+            first - DAY,
+            second - DAY,
+            first + 29,
+            first + 30,
+            second + 30,
+        ] {
+            let trains = scheduled(&feed.trips, now);
+            assert_eq!(trains, feed.next(now).0);
+        }
     }
 
     #[test]

@@ -2,10 +2,9 @@
 pub mod gsp;
 
 use crate::audio::Device;
-use std::{
-    path::Path,
-    time::{Duration, Instant},
-};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use web_time::{Duration, Instant};
 
 const BANKS: [&[u8; 65536]; 5] = [
     include_bytes!("../roms/gspbox/eprom1.bin"),
@@ -109,6 +108,7 @@ impl Phrase {
         samples
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn export(self, dir: &Path) -> Result<(), hound::Error> {
         let mut wav = hound::WavWriter::create(
             dir.join(format!("{}.wav", self.code)),
@@ -151,12 +151,7 @@ pub struct Playback {
 impl Playback {
     pub fn start(Recording { code, pcm }: Recording, volume: f32) -> Result<Self, String> {
         let length = Duration::from_secs_f64(pcm.len() as f64 / RATE as f64);
-        let mut samples = pcm.into_iter();
-        let device = Device::start(RATE, volume, move |output| {
-            for s in output {
-                *s = samples.next().unwrap_or_default();
-            }
-        })?;
+        let device = Device::play(RATE, volume, pcm)?;
         Ok(Self {
             code,
             device,
@@ -169,8 +164,15 @@ impl Playback {
         self.device.set_volume(volume)
     }
 
-    pub fn finished(&self) -> bool {
-        self.start.elapsed() > self.length + Duration::from_millis(300)
+    pub fn finished(&self) -> Result<bool, &'static str> {
+        let elapsed = self.start.elapsed();
+        let grace = Duration::from_millis(300);
+        // The first key press can queue speech before AudioContext.resume() settles.
+        #[cfg(target_arch = "wasm32")]
+        if elapsed > grace && !self.device.is_running() {
+            return Err("Click the sign to enable sound");
+        }
+        Ok(elapsed > self.length + grace)
     }
 }
 

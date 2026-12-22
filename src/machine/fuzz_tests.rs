@@ -419,6 +419,7 @@ fn fuzz_speech() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 #[ignore]
 fn fuzz_command_parser() {

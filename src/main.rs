@@ -1,5 +1,7 @@
 mod art;
+#[cfg_attr(target_arch = "wasm32", path = "web/audio.rs")]
 mod audio;
+#[cfg(not(target_arch = "wasm32"))]
 mod commands;
 mod controls;
 mod demo;
@@ -11,22 +13,36 @@ mod machine;
 mod music;
 mod service;
 mod speech;
+#[cfg(target_arch = "wasm32")]
+mod web;
 
 use chrono::{Timelike, Utc};
 use chrono_tz::Europe::Helsinki;
-use commands::Command;
 use controls::Tab;
-use eframe::egui::{self, Color32, Key, ViewportCommand, vec2};
+use eframe::egui::{self, Color32, Key};
 use face::{Appearance, Face};
-use service::{Clock, Content, Custom, Mode, Platform, Schedule, Source};
-use speech::{PHRASES, Playback, Recording, gsp::Gsp};
-use std::{
-    path::{Path, PathBuf},
-    sync::mpsc::Receiver,
-    time::{Duration, Instant},
+use service::{Clock, Custom, Mode, Platform, Schedule, Source};
+use speech::{Playback, Recording, gsp::Gsp};
+use web_time::{Duration, Instant};
+#[cfg(not(target_arch = "wasm32"))]
+use {
+    commands::Command,
+    eframe::egui::{ViewportCommand, vec2},
+    service::Content,
+    speech::PHRASES,
+    std::{
+        path::{Path, PathBuf},
+        sync::mpsc::Receiver,
+    },
 };
 
+#[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_WIDTH: f32 = 1322.;
+
+#[cfg(not(target_arch = "wasm32"))]
+const SETTINGS_KEY: &str = eframe::APP_KEY;
+#[cfg(target_arch = "wasm32")]
+const SETTINGS_KEY: &str = env!("CARGO_PKG_NAME");
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -35,6 +51,7 @@ struct Settings {
     appearance: Appearance,
     volume: f32,
     draft: Custom,
+    #[cfg(not(target_arch = "wasm32"))]
     demo_path: Option<PathBuf>,
 }
 
@@ -45,6 +62,7 @@ impl Default for Settings {
             appearance: Default::default(),
             volume: 0.6,
             draft: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             demo_path: demo::default_path().filter(|path| path.is_file()),
         }
     }
@@ -60,6 +78,7 @@ struct App {
     draft: Custom,
     clock: Clock,
     demo: Option<demo::Player>,
+    #[cfg(not(target_arch = "wasm32"))]
     demo_path: Option<PathBuf>,
     demo_error: String,
     audio: Option<Playback>,
@@ -68,18 +87,31 @@ struct App {
     image_error: String,
     drawing: bool,
     volume: f32,
+    #[cfg(not(target_arch = "wasm32"))]
     input: Option<Receiver<Command>>,
     last: Instant,
     controls: bool,
     tab: Tab,
     confirm_reset: bool,
     persist: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     pinned: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     width: f32,
 }
 
 impl App {
-    fn new(settings: Settings, persist: bool, input: Option<Receiver<Command>>) -> Self {
+    fn from_context(cc: &eframe::CreationContext<'_>, persist: bool) -> Self {
+        controls::style(&cc.egui_ctx);
+        let settings = cc
+            .storage
+            .filter(|_| persist)
+            .and_then(|s| eframe::get_value(s, SETTINGS_KEY))
+            .unwrap_or_default();
+        Self::new(settings, persist)
+    }
+
+    fn new(settings: Settings, persist: bool) -> Self {
         Self {
             platform: Platform::new(settings.schedule),
             hsl_platform: hsl::DEFAULT,
@@ -90,6 +122,7 @@ impl App {
             draft: settings.draft,
             clock: Clock::System,
             demo: None,
+            #[cfg(not(target_arch = "wasm32"))]
             demo_path: settings.demo_path,
             demo_error: String::new(),
             volume: settings.volume,
@@ -103,22 +136,33 @@ impl App {
             tab: Tab::Departures,
             confirm_reset: false,
             persist,
+            #[cfg(not(target_arch = "wasm32"))]
             pinned: false,
+            #[cfg(not(target_arch = "wasm32"))]
             width: DEFAULT_WIDTH,
-            input,
+            #[cfg(not(target_arch = "wasm32"))]
+            input: None,
         }
     }
 
     fn full_reset(&mut self, ctx: &egui::Context) {
-        if self.pinned {
-            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
-        }
-        if fullscreen(ctx) {
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
-        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let input = {
+            if self.pinned {
+                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+            }
+            if fullscreen(ctx) {
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            }
+            self.input.take()
+        };
         ctx.data_mut(|data| data.remove_by_type::<egui::text_edit::TextEditState>());
-        *self = Self::new(Settings::default(), self.persist, self.input.take());
-        self.resize(ctx);
+        *self = Self::new(Settings::default(), self.persist);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.input = input;
+            self.resize(ctx);
+        }
         ctx.request_repaint();
     }
 
@@ -127,23 +171,49 @@ impl App {
         self.audio_error.clear();
         match Playback::start(phrase.into(), self.volume) {
             Ok(audio) => self.audio = Some(audio),
-            Err(error) => {
-                self.audio_error = format!("Audio output failed ({error})");
-                eprintln!("{}", self.audio_error);
-                self.controls = true;
-                self.tab = Tab::Audio;
-            }
+            Err(error) => self.audio_failed(&error),
         }
+    }
+
+    fn audio_failed(&mut self, error: &str) {
+        self.audio = None;
+        self.audio_error = format!("Audio output failed ({error})");
+        eprintln!("{}", self.audio_error);
+        self.controls = true;
+        self.tab = Tab::Audio;
+    }
+
+    fn live_track(&self) -> Option<u8> {
+        self.platform
+            .source
+            .is_hsl()
+            .then_some(self.hsl_platform.number)
     }
 
     fn clock_seconds(&self) -> u32 {
         if self.platform.source.is_hsl() && self.clock == Clock::System {
-            Utc::now()
+            return Utc::now()
                 .with_timezone(&Helsinki)
-                .num_seconds_from_midnight()
-        } else {
-            self.clock.seconds() as u32
+                .num_seconds_from_midnight();
         }
+        self.clock.seconds() as u32
+    }
+
+    fn show_hsl(&mut self, platform: hsl::Platform, layout: live::Layout) {
+        self.hsl_platform = platform;
+        if let Source::Hsl(live) = &mut self.platform.source {
+            live.select(platform, layout);
+        } else {
+            let mut live = live::Live::new(platform);
+            live.station.set_layout(layout);
+            self.platform.source = Source::Hsl(Box::new(live));
+        }
+        self.show_service();
+    }
+
+    fn show_loop(&mut self) {
+        self.platform.source = Source::Loop;
+        self.show_service();
     }
 
     fn show_service(&mut self) {
@@ -156,21 +226,27 @@ impl App {
         self.tab = Tab::Departures;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn play_demo(&mut self, path: Option<PathBuf>) -> Result<(), String> {
         let path = path
             .or_else(|| self.demo_path.clone())
             .ok_or("Supply sooda’s release ZIP, demo.hex, or the converted BIN file.")?;
         let firmware = demo::Firmware::load(&path)?;
         self.demo_path = Some(path);
+        self.start_demo(firmware);
+        Ok(())
+    }
+
+    fn start_demo(&mut self, firmware: demo::Firmware) {
         self.demo_error.clear();
         self.audio = None;
         self.drawing = false;
         self.confirm_reset = false;
         self.tab = Tab::Demo;
         self.demo = Some(demo::Player::new(firmware, self.volume));
-        Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn execute(&mut self, ctx: &egui::Context, cmd: Command) {
         if let Some(player) = &self.demo {
             match cmd {
@@ -181,17 +257,7 @@ impl App {
             }
         }
         match cmd {
-            Command::Live(layout, platform) => {
-                self.hsl_platform = platform;
-                if let Source::Hsl(live) = &mut self.platform.source {
-                    live.select(platform, layout);
-                } else {
-                    let mut live = live::Live::new(platform);
-                    live.station.set_layout(layout);
-                    self.platform.source = Source::Hsl(Box::new(live));
-                }
-                self.show_service();
-            }
+            Command::Live(layout, platform) => self.show_hsl(platform, layout),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Command::NowPlaying(player) => {
                 self.music_player = player.clone();
@@ -202,10 +268,7 @@ impl App {
                 }
                 self.show_service();
             }
-            Command::Loop => {
-                self.platform.source = Source::Loop;
-                self.show_service();
-            }
+            Command::Loop => self.show_loop(),
             Command::Demo(path) => {
                 if let Err(error) = self.play_demo(path) {
                     eprintln!("{error}");
@@ -231,24 +294,10 @@ impl App {
                 self.platform.mode = Mode::Artwork;
             }
             Command::Image { path, modem } => {
-                self.image_error.clear();
-                match machine::Display::from_png(&path, self.appearance.info_left) {
-                    Ok(frame) => {
-                        if modem {
-                            self.platform.send_image(&frame);
-                        } else {
-                            self.platform.art = frame;
-                            self.platform.mode = Mode::Artwork;
-                        }
-                        self.controls = false;
-                    }
-                    Err(e) => {
-                        self.image_error = format!("Could not read the image ({e})");
-                        eprintln!("{}", self.image_error);
-                        self.controls = true;
-                        self.tab = Tab::Pixels;
-                    }
-                }
+                self.show_image(
+                    machine::Display::from_png(&path, self.appearance.info_left),
+                    modem,
+                );
             }
             Command::Show(n, time, train) => self.platform.select(n, time, train),
             Command::Text(text) => {
@@ -282,11 +331,58 @@ impl App {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn resize(&self, ctx: &egui::Context) {
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(
             self.width,
             self.width / self.appearance.aspect(),
         )));
+    }
+
+    fn show_image(&mut self, image: image::ImageResult<machine::Display>, modem: bool) {
+        self.image_error.clear();
+        match image {
+            Ok(frame) => {
+                if modem {
+                    self.platform.send_image(&frame);
+                } else {
+                    self.platform.art = frame;
+                    self.platform.mode = Mode::Artwork;
+                }
+                self.controls = false;
+            }
+            Err(e) => {
+                self.image_error = format!("Could not read the image ({e})");
+                eprintln!("{}", self.image_error);
+                self.controls = true;
+                self.tab = Tab::Pixels;
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn handle_input(&mut self, ctx: &egui::Context) {
+        while let Some(reply) = self.platform.take_reply() {
+            commands::print_reply(reply);
+        }
+        // Limit the work per frame even when a pipe has a continuous producer.
+        for _ in 0..8 {
+            let Some(cmd) = self.input.as_ref().and_then(|input| input.try_recv().ok()) else {
+                break;
+            };
+            self.execute(ctx, cmd);
+            ctx.request_repaint();
+        }
+        if let Some(path) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
+        {
+            let extension = path.extension().unwrap_or_default().to_ascii_lowercase();
+            if matches!(extension.to_str(), Some("zip" | "hex" | "bin")) {
+                self.execute(ctx, Command::Demo(Some(path)));
+                self.controls = self.demo.is_none();
+            } else {
+                self.execute(ctx, Command::Image { path, modem: false });
+            }
+        }
     }
 
     fn keys(&mut self, ctx: &egui::Context) {
@@ -301,24 +397,30 @@ impl App {
         if pressed(Key::Escape) {
             if self.controls {
                 self.controls = false;
+                return;
             } else if self.demo.is_some() {
                 self.demo = None;
-            } else if fullscreen(ctx) {
+                return;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if fullscreen(ctx) {
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if pressed(Key::F11) {
             toggle_fullscreen(ctx);
         }
         if ctx.wants_keyboard_input() {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if pressed(Key::Plus) || pressed(Key::Equals) || pressed(Key::Minus) {
             self.width =
                 (self.width + if pressed(Key::Minus) { -100. } else { 100. }).clamp(900., 3600.);
             self.resize(ctx);
         }
-        if let Some(player) = &self.demo {
+        if let Some(player) = &mut self.demo {
             if pressed(Key::Space) {
                 player.pause(!player.paused());
             }
@@ -351,10 +453,12 @@ impl App {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn fullscreen(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn toggle_fullscreen(ctx: &egui::Context) {
     ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen(ctx)));
 }
@@ -364,11 +468,18 @@ impl eframe::App for App {
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f64();
         self.last = now;
-        if self.audio.as_ref().is_some_and(Playback::finished) {
-            self.audio = None;
+        if let Some(audio) = &self.audio {
+            match audio.finished() {
+                Ok(true) => self.audio = None,
+                Ok(false) => {}
+                Err(error) => self.audio_failed(error),
+            }
         }
         self.clock.advance(dt);
-        if let Some(player) = &self.demo {
+        // Don't replay hours of controller activity when a hidden tab wakes up.
+        #[cfg(target_arch = "wasm32")]
+        let dt = dt.min(1.);
+        if let Some(player) = &mut self.demo {
             player.advance(dt);
             if player.finished() {
                 self.demo = None;
@@ -379,27 +490,7 @@ impl eframe::App for App {
         {
             self.play(phrase);
         }
-        while let Some(reply) = self.platform.take_reply() {
-            commands::print_reply(reply);
-        }
-        // Limit the work per frame even when a pipe has a continuous producer.
-        for _ in 0..8 {
-            let Some(cmd) = self.input.as_ref().and_then(|input| input.try_recv().ok()) else {
-                break;
-            };
-            self.execute(ctx, cmd);
-            ctx.request_repaint();
-        }
-        if let Some(path) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
-        {
-            let extension = path.extension().unwrap_or_default().to_ascii_lowercase();
-            if matches!(extension.to_str(), Some("zip" | "hex" | "bin")) {
-                self.execute(ctx, Command::Demo(Some(path)));
-                self.controls = self.demo.is_none();
-            } else {
-                self.execute(ctx, Command::Image { path, modem: false });
-            }
-        }
+        self.handle_input(ctx);
         if !self.confirm_reset {
             self.keys(ctx);
         }
@@ -419,8 +510,8 @@ impl eframe::App for App {
                     appearance.track = 1;
                     player.display().cloned().unwrap_or_default()
                 } else {
-                    if self.platform.source.is_hsl() {
-                        appearance.track = self.hsl_platform.number;
+                    if let Some(track) = self.live_track() {
+                        appearance.track = track;
                     }
                     self.platform.frame()
                 };
@@ -452,6 +543,7 @@ impl eframe::App for App {
                     }
                     return;
                 }
+                #[cfg(not(target_arch = "wasm32"))]
                 if response.drag_started_by(egui::PointerButton::Primary) && !fullscreen(ctx) {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
@@ -509,12 +601,13 @@ impl eframe::App for App {
         if self.persist {
             eframe::set_value(
                 storage,
-                eframe::APP_KEY,
+                SETTINGS_KEY,
                 &Settings {
                     schedule: self.platform.schedule.clone(),
                     appearance: self.appearance,
                     volume: self.volume,
                     draft: self.draft.clone(),
+                    #[cfg(not(target_arch = "wasm32"))]
                     demo_path: self.demo_path.clone(),
                 },
             );
@@ -526,6 +619,7 @@ impl eframe::App for App {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1).peekable();
     let persist = args.len() == 0;
@@ -622,17 +716,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         opts,
         Box::new(move |cc| {
             let ctx = &cc.egui_ctx;
-            controls::style(ctx);
-            let settings: Settings = cc
-                .storage
-                .filter(|_| persist)
-                .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
-                .unwrap_or_default();
-            let mut app = App::new(
-                settings,
-                persist,
-                stdin.then(|| commands::stdin(ctx.clone())),
-            );
+            let mut app = App::from_context(cc, persist);
+            app.input = stdin.then(|| commands::stdin(ctx.clone()));
             app.controls = controls;
             app.width = width;
             if !fullscreen && app.appearance.layout == face::Layout::NoClock {
@@ -653,14 +738,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(target_arch = "wasm32")]
+fn main() {}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 
     #[test]
     fn full_reset_reboots_with_defaults_and_clears_temporary_records() {
         let ctx = egui::Context::default();
-        let mut app = App::new(Settings::default(), false, None);
+        let mut app = App::new(Settings::default(), false);
         let recall = || commands::parse("packet 0200400E000050000000").unwrap();
         app.execute(&ctx, recall());
         app.platform.advance(2.);

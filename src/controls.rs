@@ -1,18 +1,21 @@
 use crate::{
-    App, Command, demo,
+    App, demo,
     face::Layout,
-    fullscreen, hsl,
+    hsl,
     live::Layout as LiveLayout,
     machine::Packet,
     service::{Clock, Content, Custom, Mode, Source},
     speech::PHRASES,
-    toggle_fullscreen,
 };
 use chrono::{DateTime, Utc};
 use chrono_tz::Europe::Helsinki;
 use eframe::egui::{
-    self, Align2, Button, Color32, ComboBox, DragValue, RichText, Slider, Stroke, Ui,
-    ViewportCommand, vec2,
+    self, Align2, Button, Color32, ComboBox, DragValue, RichText, Slider, Stroke, Ui, vec2,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use {
+    crate::{Command, fullscreen, toggle_fullscreen},
+    eframe::egui::ViewportCommand,
 };
 
 const ORANGE: Color32 = Color32::from_rgb(255, 132, 67);
@@ -53,6 +56,7 @@ pub enum Tab {
 }
 
 pub fn style(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
     ctx.style_mut(|s| {
         s.spacing.item_spacing = vec2(8., 6.);
@@ -95,7 +99,7 @@ pub fn modem_wait(ctx: &egui::Context, seconds: u64) {
 }
 
 fn demo_title(ui: &mut Ui) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(
             RichText::new("next train takes no passengers")
                 .strong()
@@ -120,6 +124,9 @@ fn choice<T: Copy + PartialEq>(
     choices: &[(T, &str)],
     width: f32,
 ) {
+    if ui.available_size_before_wrap().x < width {
+        ui.end_row();
+    }
     let title = choices.iter().find(|(k, _)| k == current).unwrap().1;
     ComboBox::from_id_salt(id)
         .width(width)
@@ -149,6 +156,9 @@ fn metro_platform(ui: &mut Ui, current: &mut hsl::Platform) {
                 }
             }
         });
+    if ui.available_size_before_wrap().x < 215. {
+        ui.end_row();
+    }
     let station = current.station;
     for &p in hsl::PLATFORMS.iter().filter(|p| p.station == station) {
         let title = if p.number == 1 {
@@ -199,89 +209,110 @@ impl App {
                     .corner_radius(10)
                     .show(ui, |ui| {
                         ui.set_width(width);
-                        if self.demo.is_some() {
-                            self.demo_controls(ui);
-                            return;
-                        }
-                        ui.horizontal(|ui| {
-                            for (tab, name) in [
-                                (Tab::Departures, "Departures"),
-                                (Tab::Text, "Custom text"),
-                                (Tab::Clock, "Clock"),
-                                (Tab::Audio, "Announcements"),
-                                (Tab::Pixels, "Pixels"),
-                                (Tab::View, "Display"),
-                                (Tab::Demo, "Demo"),
-                            ] {
-                                let active = self.tab == tab;
-                                let text = RichText::new(name).strong().color(if active {
-                                    ORANGE
-                                } else {
-                                    LIGHT
-                                });
-                                if ui
-                                    .add(Button::new(text).fill(if active {
-                                        Color32::from_gray(52)
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    }))
-                                    .clicked()
-                                {
-                                    self.tab = tab;
-                                }
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .button("Done")
-                                        .on_hover_text("Hide controls   Esc")
-                                        .clicked()
-                                    {
-                                        self.controls = false;
-                                    }
-                                    if let Some(a) = &self.audio {
-                                        let name = if a.code.len() > 2 { "Sequence" } else { &a.code };
-                                        ui.label(RichText::new(format!("Playing  {name}")).color(MUTED)).on_hover_text(&a.code);
-                                    }
-                                    if self.platform.mode != Mode::Service
-                                        && ui.button("Return to service").clicked()
-                                    {
-                                        self.platform.mode = Mode::Service;
-                                    }
-                                },
-                            );
-                        });
-                        ui.separator();
-                        match self.tab {
-                            Tab::Departures => self.departures(ui),
-                            Tab::Text => self.text(ui),
-                            Tab::Clock => self.clock(ui),
-                            Tab::Audio => self.audio(ui),
-                            Tab::Pixels => self.pixels(ui),
-                            Tab::View => self.view(ui),
-                            Tab::Demo => {
-                                demo_title(ui);
-                                ui.horizontal(|ui| {
-                                    if self.demo_path.is_some() && action(ui, "Play demo") {
-                                        self.execute(ui.ctx(), Command::Demo(None));
-                                        self.controls = self.demo.is_none();
-                                    }
-                                    ui.hyperlink_to("Get the demo on Pouët", "https://www.pouet.net/prod.php?which=61659");
-                                    label(ui, "Drop the release ZIP, demo.hex, or BIN file onto the sign to play.");
-                                });
-                                if !self.demo_error.is_empty() {
-                                    ui.colored_label(ORANGE, &self.demo_error);
-                                }
-                            }
-                        }
+                        ui.set_max_height(area.height() - 48.);
+                        egui::ScrollArea::vertical().show(ui, |ui| self.controls_panel(ui));
                     });
             });
     }
 
+    fn controls_panel(&mut self, ui: &mut Ui) {
+        if self.demo.is_some() {
+            self.demo_controls(ui);
+            return;
+        }
+        let tabs = [
+            (Tab::Departures, "Departures"),
+            (Tab::Text, "Custom text"),
+            (Tab::Clock, "Clock"),
+            (Tab::Audio, "Announcements"),
+            (Tab::Pixels, "Pixels"),
+            (Tab::View, "Display"),
+            (Tab::Demo, "Demo"),
+        ];
+        ui.horizontal_wrapped(|ui| {
+            if ui.available_width() < 840. {
+                choice(ui, "tab", &mut self.tab, &tabs, 146.);
+            } else {
+                for (tab, name) in tabs {
+                    let active = self.tab == tab;
+                    let text =
+                        RichText::new(name)
+                            .strong()
+                            .color(if active { ORANGE } else { LIGHT });
+                    if ui
+                        .add(Button::new(text).fill(if active {
+                            Color32::from_gray(52)
+                        } else {
+                            Color32::TRANSPARENT
+                        }))
+                        .clicked()
+                    {
+                        self.tab = tab;
+                    }
+                }
+            }
+            ui.with_layout(
+                egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+                |ui| {
+                    if ui
+                        .button("Done")
+                        .on_hover_text("Hide controls   Esc")
+                        .clicked()
+                    {
+                        self.controls = false;
+                    }
+                    if let Some(a) = &self.audio {
+                        let name = if a.code.len() > 2 {
+                            "Sequence"
+                        } else {
+                            &a.code
+                        };
+                        ui.label(RichText::new(format!("Playing  {name}")).color(MUTED))
+                            .on_hover_text(&a.code);
+                    }
+                    if self.platform.mode != Mode::Service
+                        && ui.button("Return to service").clicked()
+                    {
+                        self.platform.mode = Mode::Service;
+                    }
+                },
+            );
+        });
+        ui.separator();
+        match self.tab {
+            Tab::Departures => self.departures(ui),
+            Tab::Text => self.text(ui),
+            Tab::Clock => self.clock(ui),
+            Tab::Audio => self.audio(ui),
+            Tab::Pixels => self.pixels(ui),
+            Tab::View => self.view(ui),
+            Tab::Demo => {
+                demo_title(ui);
+                ui.horizontal_wrapped(|ui| {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self.demo_path.is_some() && action(ui, "Play demo") {
+                        self.execute(ui.ctx(), Command::Demo(None));
+                        self.controls = self.demo.is_none();
+                    }
+                    ui.hyperlink_to(
+                        "Get the demo on Pouët",
+                        "https://www.pouet.net/prod.php?which=61659",
+                    );
+                    label(
+                        ui,
+                        "Drop the release ZIP, demo.hex, or BIN file onto the sign to play.",
+                    );
+                });
+                if !self.demo_error.is_empty() {
+                    ui.colored_label(ORANGE, &self.demo_error);
+                }
+            }
+        }
+    }
+
     fn demo_controls(&mut self, ui: &mut Ui) {
-        let player = self.demo.as_ref().unwrap();
-        ui.horizontal(|ui| {
+        let player = self.demo.as_mut().unwrap();
+        ui.horizontal_wrapped(|ui| {
             demo_title(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -300,7 +331,7 @@ impl App {
         });
         ui.separator();
         let stop = ui
-            .horizontal(|ui| {
+            .horizontal_wrapped(|ui| {
                 if action(ui, if player.paused() { "Resume" } else { "Pause" }) {
                     player.pause(!player.paused());
                 }
@@ -311,7 +342,7 @@ impl App {
                 let time = |s: usize| format!("{}:{:02}", s / 60, s % 60);
                 ui.monospace(time(seconds as usize));
                 ui.scope(|ui| {
-                    ui.spacing_mut().slider_width = 300.;
+                    ui.spacing_mut().slider_width = ui.max_rect().width().min(300.);
                     if ui
                         .add(
                             Slider::new(&mut seconds, 0.0..=demo::DURATION as f64)
@@ -344,23 +375,25 @@ impl App {
         }
     }
 
-    fn departures(&mut self, ui: &mut Ui) {
+    fn source_controls(&mut self, ui: &mut Ui) {
         let manual = self.platform.source.is_loop();
         let live = self.platform.source.is_hsl();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.selectable_label(manual, "Departure loop").clicked() && !manual {
-                self.execute(ui.ctx(), Command::Loop);
+                self.show_loop();
             }
+            let hsl_label = if cfg!(target_arch = "wasm32") {
+                "HSL timetable"
+            } else {
+                "HSL metro"
+            };
             if ui
-                .selectable_label(live, "HSL metro")
-                .on_hover_text("Downloads HSL’s timetable on first use (about 88 MB).")
+                .selectable_label(live, hsl_label)
+                .on_hover_text("Downloads HSL’s timetable on first use (about 80–90 MB).")
                 .clicked()
                 && !live
             {
-                self.execute(
-                    ui.ctx(),
-                    Command::Live(LiveLayout::Bilingual, self.hsl_platform),
-                );
+                self.show_hsl(self.hsl_platform, LiveLayout::Bilingual);
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
@@ -377,16 +410,18 @@ impl App {
                 }
             }
             if self.platform.source.is_hsl() {
-                ui.separator();
+                if ui.available_size_before_wrap().x < 400. {
+                    ui.end_row();
+                } else {
+                    ui.separator();
+                }
                 metro_platform(ui, &mut self.hsl_platform);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.hyperlink_to("© HSL · CC BY 4.0", "https://www.hsl.fi/en/opendata");
-                });
+                ui.hyperlink_to("© HSL · CC BY 4.0", "https://www.hsl.fi/en/opendata");
             }
         });
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Source::NowPlaying(music) = &mut self.platform.source {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Player");
                 ComboBox::from_id_salt("music_player")
                     .width(220.)
@@ -415,10 +450,14 @@ impl App {
         }
         if let Source::Hsl(live) = &mut self.platform.source {
             let mut layout = live.station.layout();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut layout, LiveLayout::Bilingual, "Bilingual");
                 ui.selectable_value(&mut layout, LiveLayout::TwoDepartures, "Two departures");
-                ui.separator();
+                if ui.available_size_before_wrap().x < 215. {
+                    ui.end_row();
+                } else {
+                    ui.separator();
+                }
                 label(ui, "Four-car train");
                 ui.selectable_value(&mut live.station.right, false, "Left");
                 ui.selectable_value(&mut live.station.right, true, "Right");
@@ -435,7 +474,7 @@ impl App {
             }
             let now = Utc::now().timestamp();
             for train in live.feed.trains.iter().take(count) {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let arrival = DateTime::from_timestamp(train.arrival, 0)
                         .unwrap()
                         .with_timezone(&Helsinki);
@@ -474,6 +513,12 @@ impl App {
                 ui.colored_label(ORANGE, format!("{source} unavailable · retrying"))
                     .on_hover_text(error);
             }
+        }
+    }
+
+    fn departures(&mut self, ui: &mut Ui) {
+        self.source_controls(ui);
+        if !self.platform.source.is_loop() {
             return;
         }
         let p = &mut self.platform;
@@ -481,7 +526,7 @@ impl App {
         let previous = s.active().clone();
         let mut restart = false;
         let mut announce = None;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let title = |i: usize| {
                 let msg = &p.bank[i];
                 format!("{:02}   {}", msg.number, msg.text[0].trim())
@@ -508,13 +553,20 @@ impl App {
                         }
                     }
                 });
+            if ui.available_size_before_wrap().x < 165. {
+                ui.end_row();
+            }
             label(ui, "Duration");
             numeric(ui, &mut s.edit().minutes, 99);
             ui.label(":");
             numeric(ui, &mut s.edit().seconds, 59);
             let service = s.edit();
+            let cars_width = 142.;
+            if ui.available_size_before_wrap().x < cars_width {
+                ui.end_row();
+            }
             ComboBox::from_id_salt("cars")
-                .width(142.)
+                .width(cars_width)
                 .selected_text(TRAINS[service.train as usize])
                 .show_ui(ui, |ui| {
                     for (i, &item) in TRAINS.iter().enumerate() {
@@ -525,7 +577,7 @@ impl App {
             ui.checkbox(&mut service.blink, "Blink on arrival")
                 .on_hover_text("Flash the train symbol during the last minute");
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let seconds = p.remaining.ceil() as u32;
             ui.label(
                 RichText::new(format!("{:02}:{:02}", seconds / 60, seconds % 60))
@@ -601,7 +653,7 @@ impl App {
     }
 
     fn text(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for (i, name) in ["Top", "Bottom"].iter().enumerate() {
                 label(ui, name);
                 ui.add(
@@ -617,7 +669,7 @@ impl App {
         });
         let [top, bottom] = self.draft.lines.each_ref().map(|line| line.chars().count());
         let long = top.max(bottom) > Packet::TEXT_LIMIT;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             choice(ui, "font", &mut self.draft.font, &FONTS, 116.);
             ui.add_enabled_ui(!self.draft.scroll, |ui| {
                 choice(ui, "align", &mut self.draft.alignment, &ALIGN, 94.)
@@ -653,7 +705,7 @@ impl App {
                 );
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             label(ui, "600 baud modem");
             ui.separator();
             label(ui, "Scroll top by");
@@ -699,16 +751,14 @@ impl App {
             Clock::Manual { speed, .. } => speed,
             _ => 0.,
         };
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            let system = if self.live_track().is_some() {
+                "Helsinki time"
+            } else {
+                "System time"
+            };
             if ui
-                .selectable_label(
-                    self.clock == Clock::System,
-                    if self.platform.source.is_hsl() {
-                        "Helsinki time"
-                    } else {
-                        "System time"
-                    },
-                )
+                .selectable_label(self.clock == Clock::System, system)
                 .clicked()
             {
                 self.clock = Clock::System;
@@ -746,7 +796,7 @@ impl App {
                 }
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             label(ui, "Dial speed");
             for (value, name) in [
                 (0., "Stopped"),
@@ -774,7 +824,7 @@ impl App {
     }
 
     fn audio(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for phrase in PHRASES {
                 if ui
                     .button(phrase.name)
@@ -809,7 +859,7 @@ impl App {
                 self.audio = None;
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             label(ui, "Volume");
             if ui
                 .add(Slider::new(&mut self.volume, 0.0..=1.0).show_value(false))
@@ -819,19 +869,20 @@ impl App {
             {
                 self.audio_error = e;
             }
-            if !self.platform.source.is_loop() {
+            let in_loop = self.platform.source.is_loop();
+            let s = &mut self.platform.schedule;
+            if in_loop {
+                ui.checkbox(&mut s.announce, "Auto announce");
+                ui.add(DragValue::new(&mut s.lead).range(1..=99));
+                label(ui, "seconds before arrival");
+            }
+            if !self.audio_error.is_empty() {
+                ui.colored_label(ORANGE, &self.audio_error);
+            } else if !in_loop {
                 label(
                     ui,
                     "Automatic announcements are available in the departure loop.",
                 );
-                return;
-            }
-            let s = &mut self.platform.schedule;
-            ui.checkbox(&mut s.announce, "Auto announce");
-            ui.add(DragValue::new(&mut s.lead).range(1..=99));
-            label(ui, "seconds before arrival");
-            if !self.audio_error.is_empty() {
-                ui.colored_label(ORANGE, &self.audio_error);
             } else if s.active().phrase(&self.platform.bank).is_none() {
                 label(ui, "No recording for this message");
             } else {
@@ -841,7 +892,7 @@ impl App {
     }
 
     fn pixels(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if action(ui, "Draw on sign") {
                 if self.platform.mode != Mode::Artwork {
                     self.platform.art = self.platform.frame();
@@ -862,8 +913,13 @@ impl App {
                 self.platform.art = frame;
                 self.platform.mode = Mode::Artwork;
             }
+            #[cfg(target_arch = "wasm32")]
+            let clipboard = web_sys::window().unwrap().is_secure_context();
+            #[cfg(not(target_arch = "wasm32"))]
+            let clipboard = true;
             if ui
-                .button("Copy bits")
+                .add_enabled(clipboard, Button::new("Copy bits"))
+                .on_disabled_hover_text("Copying requires HTTPS or localhost")
                 .on_hover_text("Copy a frame command for --stdin")
                 .clicked()
             {
@@ -881,7 +937,8 @@ impl App {
                 self.controls = false;
             }
             if ui
-                .button("Copy packets")
+                .add_enabled(clipboard, Button::new("Copy packets"))
+                .on_disabled_hover_text("Copying requires HTTPS or localhost")
                 .on_hover_text("Copy the three modem commands for --stdin or --probe")
                 .clicked()
             {
@@ -929,7 +986,7 @@ impl App {
     }
 
     fn view(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let old = self.appearance.layout;
             choice(
                 ui,
@@ -944,13 +1001,14 @@ impl App {
             );
             if old != self.appearance.layout {
                 self.appearance.info_left = self.appearance.layout == Layout::Right;
+                #[cfg(not(target_arch = "wasm32"))]
                 if !fullscreen(ui.ctx()) {
                     self.resize(ui.ctx());
                 }
             }
             ui.checkbox(&mut self.appearance.info_left, "Minutes left");
-            if self.platform.source.is_hsl() {
-                label(ui, &format!("Raide {} Spår", self.hsl_platform.number));
+            if let Some(track) = self.live_track() {
+                label(ui, &format!("Raide {track} Spår"));
             } else {
                 choice(
                     ui,
@@ -982,28 +1040,31 @@ impl App {
                 self.confirm_reset = true;
             }
         });
-        ui.horizontal(|ui| {
-            if ui.button("Smaller").clicked() {
-                self.width = (self.width - 100.).max(900.);
-                self.resize(ui.ctx());
+        ui.horizontal_wrapped(|ui| {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if ui.button("Smaller").clicked() {
+                    self.width = (self.width - 100.).max(900.);
+                    self.resize(ui.ctx());
+                }
+                if ui.button("Larger").clicked() {
+                    self.width = (self.width + 100.).min(3600.);
+                    self.resize(ui.ctx());
+                }
+                if ui.button("Fullscreen").on_hover_text("F11").clicked() {
+                    toggle_fullscreen(ui.ctx());
+                }
+                if ui.checkbox(&mut self.pinned, "Always on top").changed() {
+                    let level = if self.pinned {
+                        egui::WindowLevel::AlwaysOnTop
+                    } else {
+                        egui::WindowLevel::Normal
+                    };
+                    ui.ctx()
+                        .send_viewport_cmd(ViewportCommand::WindowLevel(level));
+                }
+                ui.separator();
             }
-            if ui.button("Larger").clicked() {
-                self.width = (self.width + 100.).min(3600.);
-                self.resize(ui.ctx());
-            }
-            if ui.button("Fullscreen").on_hover_text("F11").clicked() {
-                toggle_fullscreen(ui.ctx());
-            }
-            if ui.checkbox(&mut self.pinned, "Always on top").changed() {
-                let level = if self.pinned {
-                    egui::WindowLevel::AlwaysOnTop
-                } else {
-                    egui::WindowLevel::Normal
-                };
-                ui.ctx()
-                    .send_viewport_cmd(ViewportCommand::WindowLevel(level));
-            }
-            ui.separator();
             if ui
                 .button("Wait for modem")
                 .on_hover_text("Clear the sign and let the controller time out after 2½–3 minutes.")
@@ -1026,12 +1087,15 @@ impl App {
             ) {
                 ui.checkbox(&mut self.platform.rear, "Rear face");
             }
-            ui.separator();
-            if ui.button("Minimise").clicked() {
-                ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
-            }
-            if ui.button("Quit").clicked() {
-                ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                ui.separator();
+                if ui.button("Minimise").clicked() {
+                    ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
+                }
+                if ui.button("Quit").clicked() {
+                    ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                }
             }
         });
     }

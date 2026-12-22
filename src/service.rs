@@ -350,6 +350,7 @@ impl Platform {
         link.transmit(Packet::Write(b"0200400S00".to_vec()));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn take_reply(&mut self) -> Option<Result<Vec<u8>, &'static str>> {
         self.link.as_mut()?.take_reply()
     }

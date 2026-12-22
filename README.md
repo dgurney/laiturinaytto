@@ -1,13 +1,31 @@
 # Laiturinäyttö
 
-Desktop emulator of Helsinki's old two-line metro platform signs. The original Intel 8085 firmware drives the LCDs, and the GSP-AS85 speech firmware plays six bilingual announcements.
+Emulator of Helsinki's old two-line metro platform signs for desktop and web. The original Intel 8085 firmware drives the LCDs, and the GSP-AS85 speech firmware plays six bilingual announcements.
 
 ![Track 2 display showing a six-car train to Ruoholahti](docs/platform.png)
 
 > [!NOTE]
 > All code was written by AI, my part was driving the idea to completion.
 
-## Running
+## WebAssembly
+
+With Rust 1.95+ and a POSIX shell, install the WebAssembly target and the version of `wasm-bindgen-cli` matching [Cargo.lock](Cargo.lock). Then build the static site.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+./bundle-web.sh
+```
+
+Serve the contents of `target/web/` together at the site root or in any subdirectory. All assets use relative URLs. The build needs no backend, URL rewrites, or special headers. For a local test, run `python3 -m http.server --directory target/web` and open [localhost:8000](http://localhost:8000/).
+
+Click or tap the sign to open the controls and enable sound. The sign fits the browser window, and settings are saved in local storage. Drop a PNG or the [Assembly demo](roms/README.md#assembly-2013-demo) onto the sign to load it locally. If the demo starts silently, click or tap the sign to enable sound at the current playback position. Clipboard buttons require HTTPS or localhost.
+
+Select **Departures → HSL timetable** to show scheduled departures. Choose a station, platform, and either the bilingual or two-departure layout. The first use downloads HSL's regional timetable (about 80–90 MB) in a background worker. The browser caches just the metro timetable and refreshes it daily while selected. If a refresh fails, the sign keeps using the cached schedule for the dates it covers.
+
+The web version cannot show live delays or cancellations because HSL's real-time feeds block cross-origin access. Now playing, desktop window controls, and command-line features are also desktop-only.
+
+## Running on desktop
 
 Requires Rust 1.95+, a C compiler, and OpenGL. The binary includes the [ROMs](roms/README.md). Only live HSL departures need network access.
 

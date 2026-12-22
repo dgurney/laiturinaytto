@@ -1,15 +1,17 @@
 //! Cache recurring metro trips with their calendars. Expand only the selected platform.
-use super::{Key, Result, Trip};
+#[cfg(not(target_arch = "wasm32"))]
+use super::Key;
+use super::{Result, Trip};
 use chrono::{Datelike, NaiveDate};
 use chrono_tz::Europe::Helsinki;
 use csv::{ByteRecord, Reader};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap},
-    fs,
-    io::{Cursor, Read, Write},
-    path::Path,
+    io::{Cursor, Read},
 };
+#[cfg(not(target_arch = "wasm32"))]
+use std::{fs, io::Write, path::Path};
 use zip::ZipArchive;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -41,10 +43,12 @@ struct Pattern {
 }
 
 impl Timetable {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn read(path: &Path) -> Result<Self> {
         Ok(serde_json::from_slice(&fs::read(path)?)?)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn write(&self, path: &Path) -> Result<()> {
         let dir = path.parent().unwrap();
         fs::create_dir_all(dir)?;
@@ -58,7 +62,7 @@ impl Timetable {
         self.services.is_empty()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub fn stops(&self) -> BTreeSet<u32> {
         self.services
             .iter()
@@ -72,12 +76,13 @@ impl Timetable {
         let mut trips = Vec::new();
         for service in &self.services {
             for pattern in &service.patterns {
-                for &(id, arrival, next_stop) in &pattern.calls {
+                for &(id, arrival, _next_stop) in &pattern.calls {
                     if id != stop {
                         continue;
                     }
                     for day in &service.days {
                         trips.push(Trip {
+                            #[cfg(not(target_arch = "wasm32"))]
                             key: Key {
                                 day: day.date.clone(),
                                 route: pattern.route.clone(),
@@ -86,7 +91,8 @@ impl Timetable {
                             },
                             destination: pattern.destination.clone(),
                             arrival: day.start + arrival,
-                            next_stop,
+                            #[cfg(not(target_arch = "wasm32"))]
+                            next_stop: _next_stop,
                         });
                     }
                 }
@@ -270,7 +276,7 @@ pub fn parse(bytes: &[u8], saved: i64) -> Result<Timetable> {
     Ok(Timetable { saved, services })
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use zip::{ZipWriter, write::SimpleFileOptions};

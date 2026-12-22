@@ -1,14 +1,17 @@
 //! Run controller experiments in simulated time, without a display or sound device.
-use super::{CPU_HZ, Display, Machine, Packet};
+#[cfg(not(target_arch = "wasm32"))]
+use super::Packet;
+use super::{CPU_HZ, Display, Machine};
+use crate::speech::Recording;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::{
     commands::{self, Command},
     service::Mode,
-    speech::{Recording, gsp::Gsp},
+    speech::gsp::Gsp,
 };
-use std::{
-    io::{self, BufRead, Error, Write},
-    sync::OnceLock,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::{self, BufRead, Error, Write};
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Serial {
@@ -19,6 +22,10 @@ pub(super) enum Serial {
 }
 
 #[derive(Clone)]
+#[cfg_attr(
+    target_arch = "wasm32",
+    expect(dead_code, reason = "Only the CLI prints the full controller trace")
+)]
 enum Event {
     Latch {
         rear: bool,
@@ -101,6 +108,7 @@ impl Trace {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn write_to(&self, out: &mut impl Write) -> io::Result<()> {
         for (t, event) in &self.events {
             match event {
@@ -186,6 +194,7 @@ pub fn diagnostic_delay(time: f64) -> f64 {
         .map_or(f64::INFINITY, |(at, _)| at - time)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn trace(
     sign: &mut Machine,
     out: &mut impl Write,
@@ -204,6 +213,7 @@ fn trace(
     writeln!(out, "+{:.6}  done", trace.elapsed(sign.board.cycles))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn writes(
     sign: &mut Machine,
     out: &mut impl Write,
@@ -218,6 +228,7 @@ fn writes(
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run(input: impl BufRead, out: &mut impl Write) -> io::Result<()> {
     let mut sign = Machine::with_speech();
     let mut gsp = Gsp::default();
@@ -262,7 +273,7 @@ pub fn run(input: impl BufRead, out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 

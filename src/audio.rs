@@ -131,6 +131,15 @@ unsafe extern "C" fn pull(
 }
 
 impl Device {
+    pub fn play(rate: u32, volume: f32, pcm: Vec<i16>) -> Result<Self, String> {
+        let mut samples = pcm.into_iter();
+        Self::start(rate, volume, move |output| {
+            for s in output {
+                *s = samples.next().unwrap_or_default();
+            }
+        })
+    }
+
     pub fn start(
         rate: u32,
         volume: f32,

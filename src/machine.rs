@@ -466,6 +466,7 @@ impl Machine {
         self.board.lcd.face(rear)
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub fn take_reply(&mut self) -> Option<Result<Vec<u8>, &'static str>> {
         self.board.modem.replies.pop_front()
     }
@@ -640,6 +641,10 @@ impl Machine {
 #[derive(Clone)]
 pub enum Packet {
     Write(Vec<u8>),
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(test)),
+        expect(dead_code, reason = "Only the CLI requests modem replies")
+    )]
     Read,
 }
 

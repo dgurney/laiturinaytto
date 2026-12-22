@@ -1,5 +1,6 @@
 //! Static artwork and direct electrode access for animations.
 use crate::machine::Display;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 // A full square on each of the eight rows of a column.
@@ -16,8 +17,13 @@ impl Display {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn from_png(path: &Path, info_left: bool) -> image::ImageResult<Self> {
-        let gray = image::open(path)?
+        Ok(Self::from_image(image::open(path)?, info_left))
+    }
+
+    pub fn from_image(image: image::DynamicImage, info_left: bool) -> Self {
+        let gray = image
             .resize_exact(120, 16, image::imageops::FilterType::Triangle)
             .into_luma_alpha8();
         let mut frame = Self::default();
@@ -27,10 +33,11 @@ impl Display {
                 *frame.column(col as usize, y as usize / 8) |= CELLS[y as usize % 8];
             }
         }
-        Ok(frame)
+        frame
     }
 
     /// sooda's unpadded wire order for the two lines and the paired auxiliary modules.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub fn from_bits(text: &str) -> Result<Self, String> {
         if text.len() != 5520 || !text.bytes().all(|b| matches!(b, b'0' | b'1')) {
             return Err("A frame must contain 5520 binary digits".into());
@@ -87,6 +94,23 @@ mod tests {
     fn pixel_groups_partition_the_column() {
         assert_eq!(CELLS.iter().sum::<u32>(), 0x7fffff);
         assert_eq!(CELLS.iter().fold(0, |mask, c| mask | c), 0x7fffff);
+    }
+
+    #[test]
+    fn dropped_image_follows_the_minutes_panel() {
+        let mut pixels = image::GrayAlphaImage::new(120, 16);
+        pixels.put_pixel(0, 0, image::LumaA([0, 255]));
+        pixels.put_pixel(119, 15, image::LumaA([0, 255]));
+        let image = image::DynamicImage::ImageLumaA8(pixels);
+        let mut right = Display::default();
+        right.lines[0][0] = CELLS[0];
+        right.info[47] = CELLS[7];
+        assert_eq!(Display::from_image(image.clone(), false), right);
+
+        let mut left = Display::default();
+        left.info[0] = CELLS[0];
+        left.lines[1][95] = CELLS[7];
+        assert_eq!(Display::from_image(image, true), left);
     }
 
     #[test]

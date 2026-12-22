@@ -93,6 +93,13 @@ impl Memory for Board {
     }
 }
 
+#[cfg_attr(
+    target_arch = "wasm32",
+    expect(
+        dead_code,
+        reason = "Only the CLI accepts serial and parallel commands"
+    )
+)]
 pub enum Input {
     Serial(Vec<u8>),
     Parallel(u8),

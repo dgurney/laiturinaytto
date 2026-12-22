@@ -47,6 +47,7 @@ impl Default for Appearance {
 }
 
 impl Appearance {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn aspect(&self) -> f32 {
         self.width() as f32 / HEIGHT as f32
     }

@@ -1,18 +1,24 @@
 //! sooda's Assembly 2013 demo drives the LCDs from a Teensy++ 2.0.
-use crate::audio::Device;
 use crate::machine::Display;
 use avr8rs::sim::cpu::{Bus, Cpu, avr_interrupt, execute};
-use ring::digest::{SHA256, digest};
+use sha2::{Digest, Sha256};
+use std::io::{Cursor, Read};
+#[cfg(not(target_arch = "wasm32"))]
 use std::{
     fs::File,
-    io::{Cursor, Read},
     path::{Path, PathBuf},
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
-    },
 };
 
+#[cfg(target_arch = "wasm32")]
+mod web;
+#[cfg(target_arch = "wasm32")]
+pub use web::Player;
+#[cfg(not(target_arch = "wasm32"))]
+mod native;
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::Player;
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn default_path() -> Option<PathBuf> {
     Some(
         dirs::data_local_dir()?
@@ -25,11 +31,15 @@ pub fn default_path() -> Option<PathBuf> {
 pub struct Firmware(Vec<u8>);
 
 impl Firmware {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn load(path: &Path) -> Result<Self, String> {
-        Self::read(path).map_err(|error| format!("Could not load {} ({error})", path.display()))
+        File::open(path)
+            .map_err(Into::into)
+            .and_then(Self::read)
+            .map_err(|error| format!("Could not load {} ({error})", path.display()))
     }
 
-    fn read(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn read(reader: impl Read) -> Result<Self, Box<dyn std::error::Error>> {
         const MAX_BYTES: u64 = 256 * 1024;
         const EXPECTED: [u8; 32] = [
             0xcb, 0x5a, 0x6f, 0x80, 0xc6, 0xd4, 0x7c, 0xaf, 0x05, 0xf3, 0x2f, 0xd2, 0xed, 0x2b,
@@ -37,9 +47,7 @@ impl Firmware {
             0x90, 0x66, 0x1b, 0xf2,
         ];
         let mut bytes = Vec::new();
-        File::open(path)?
-            .take(MAX_BYTES + 1)
-            .read_to_end(&mut bytes)?;
+        reader.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_BYTES {
             return Err("File is larger than the original release".into());
         }
@@ -53,7 +61,7 @@ impl Firmware {
         if bytes.starts_with(b":") {
             bytes = decode_hex(std::str::from_utf8(&bytes)?)?;
         }
-        if digest(&SHA256, &bytes).as_ref() != EXPECTED {
+        if Sha256::digest(&bytes).as_slice() != EXPECTED {
             return Err("Expected sooda’s original Assembly 2013 demo".into());
         }
         Ok(Self(bytes))
@@ -195,124 +203,7 @@ impl Teensy {
     }
 }
 
-// One writer runs the AVR ahead of playback. The audio callback never waits
-// on the emulator, and the UI reads the LCDs at the same sample position.
-struct Timeline {
-    frames: Box<[OnceLock<Frame>]>,
-    position: AtomicUsize,
-    paused: AtomicBool,
-}
-
-impl Timeline {
-    fn new(firmware: Firmware) -> Arc<Self> {
-        let timeline = Arc::new(Self {
-            frames: (0..FRAMES).map(|_| OnceLock::new()).collect(),
-            position: AtomicUsize::new(0),
-            paused: AtomicBool::new(false),
-        });
-        let weak = Arc::downgrade(&timeline);
-        std::thread::spawn(move || {
-            let mut board = Teensy::new(firmware);
-            for index in 0..FRAMES {
-                let Some(timeline) = weak.upgrade() else {
-                    break;
-                };
-                timeline.frames[index].get_or_init(|| board.frame());
-            }
-        });
-        timeline
-    }
-
-    fn advance(&self, count: usize, mut output: impl FnMut(&[u8])) {
-        if self.paused.load(Relaxed) {
-            return;
-        }
-        let start = self.position.load(Relaxed);
-        let mut at = start;
-        let end = (at + count).min(self.frames.len() * SAMPLES);
-        while at < end {
-            let Some(frame) = self.frames[at / SAMPLES].get() else {
-                break;
-            };
-            let offset = at % SAMPLES;
-            let n = (SAMPLES - offset).min(end - at);
-            output(&frame.samples[offset..offset + n]);
-            at += n;
-        }
-        // A seek from the UI takes precedence over this callback.
-        let _ = self.position.compare_exchange(start, at, Relaxed, Relaxed);
-    }
-
-    fn fill_audio(&self, buffer: &mut [i16]) {
-        let mut offset = 0;
-        self.advance(buffer.len(), |samples| {
-            for &sample in samples {
-                buffer[offset] = (i16::from(sample) - 128) << 8;
-                offset += 1;
-            }
-        });
-        buffer[offset..].fill(0);
-    }
-}
-
-pub struct Player {
-    timeline: Arc<Timeline>,
-    pub audio: Result<Device, String>,
-}
-
-impl Player {
-    pub fn new(firmware: Firmware, volume: f32) -> Self {
-        let timeline = Timeline::new(firmware);
-        let source = timeline.clone();
-        let audio = Device::start(RATE as u32, volume, move |output| source.fill_audio(output));
-        if let Err(error) = &audio {
-            eprintln!("Playing demo without audio ({error})");
-        }
-        Self { timeline, audio }
-    }
-
-    pub fn paused(&self) -> bool {
-        self.timeline.paused.load(Relaxed)
-    }
-
-    pub fn pause(&self, paused: bool) {
-        self.timeline.paused.store(paused, Relaxed);
-    }
-
-    pub fn restart(&self) {
-        self.seek(0.);
-        self.pause(false);
-    }
-
-    pub fn seconds(&self) -> f64 {
-        self.timeline.position.load(Relaxed) as f64 / RATE as f64
-    }
-
-    pub fn seek(&self, seconds: f64) {
-        let position = (seconds * RATE as f64) as usize;
-        self.timeline
-            .position
-            .store(position.min(DURATION * RATE - 1), Relaxed);
-    }
-
-    pub fn display(&self) -> Option<&Display> {
-        let i = self.timeline.position.load(Relaxed) / SAMPLES;
-        Some(&self.timeline.frames.get(i)?.get()?.display)
-    }
-
-    pub fn advance(&self, dt: f64) {
-        if self.audio.is_err() {
-            self.timeline
-                .advance((dt * RATE as f64).round() as usize, |_| {});
-        }
-    }
-
-    pub fn finished(&self) -> bool {
-        self.timeline.position.load(Relaxed) >= DURATION * RATE
-    }
-}
-
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 
@@ -371,41 +262,6 @@ mod tests {
         }
         assert!(frame.samples.iter().any(|&s| s < 100));
         assert!(frame.samples.iter().any(|&s| s > 160));
-    }
-
-    #[test]
-    fn audio_and_display_share_one_position_even_when_buffering() {
-        let timeline = Arc::new(Timeline {
-            frames: vec![OnceLock::new(), OnceLock::new(), OnceLock::new()].into_boxed_slice(),
-            position: AtomicUsize::new(SAMPLES - 1),
-            paused: AtomicBool::new(false),
-        });
-        let player = Player {
-            timeline: timeline.clone(),
-            audio: Err("No audio device".into()),
-        };
-        for (index, sample) in [0, 255].into_iter().enumerate() {
-            timeline.frames[index].get_or_init(|| Frame {
-                samples: [sample; SAMPLES],
-                display: Display::default(),
-            });
-        }
-        let mut buffer = [1; SAMPLES + 2];
-        timeline.fill_audio(&mut buffer);
-        assert_eq!(buffer[0], i16::MIN);
-        assert_eq!(buffer[1..=SAMPLES], [32512; SAMPLES]);
-        assert_eq!(buffer[SAMPLES + 1], 0);
-        assert_eq!(timeline.position.load(Relaxed), 2 * SAMPLES);
-        assert!(player.display().is_none());
-        player.pause(true);
-        player.seek(0.);
-        assert!(player.display().is_some());
-        timeline.fill_audio(&mut buffer);
-        assert_eq!(buffer, [0; SAMPLES + 2]);
-        assert_eq!(player.seconds(), 0.);
-        player.restart();
-        player.advance(0.1);
-        assert_eq!(player.seconds(), 0.04);
     }
 
     #[test]
