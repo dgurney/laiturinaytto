@@ -600,7 +600,7 @@ impl Machine {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn text_fits(text: &[char]) -> bool {
         if text.len() > Packet::TEXT_LIMIT {
             return false;

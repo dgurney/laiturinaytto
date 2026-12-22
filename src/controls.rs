@@ -326,16 +326,18 @@ impl App {
             ).clicked() && !live {
                 self.execute(ui.ctx(), Command::Live(LiveLayout::Bilingual));
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
-                let music = matches!(self.platform.source, Source::Mpris(_));
+                let music = matches!(self.platform.source, Source::NowPlaying(_));
                 if ui
                     .selectable_label(music, "Now playing")
-                    .on_hover_text("Show track details from an MPRIS player on this desktop.")
+                    .on_hover_text(
+                        "Show the title, artist, and playback times from a media player.",
+                    )
                     .clicked()
                     && !music
                 {
-                    self.execute(ui.ctx(), Command::Mpris(self.mpris_player.clone()));
+                    self.execute(ui.ctx(), Command::NowPlaying(self.music_player.clone()));
                 }
             }
             if self.platform.source.is_hsl() {
@@ -346,25 +348,25 @@ impl App {
                 });
             }
         });
-        #[cfg(target_os = "linux")]
-        if let Source::Mpris(music) = &mut self.platform.source {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Source::NowPlaying(music) = &mut self.platform.source {
             ui.horizontal(|ui| {
                 ui.label("Player");
-                ComboBox::from_id_salt("mpris_player")
+                ComboBox::from_id_salt("music_player")
                     .width(220.)
                     .truncate()
-                    .selected_text(self.mpris_player.as_deref().unwrap_or("Automatic"))
+                    .selected_text(self.music_player.as_deref().unwrap_or("Automatic"))
                     .show_ui(ui, |ui| {
                         let players = music.players();
-                        let mut selected = self.mpris_player.as_deref();
+                        let mut selected = self.music_player.as_deref();
                         ui.selectable_value(&mut selected, None, "Automatic")
                             .on_hover_text("Prefer a playing app. Keep the current one on a tie.");
                         for name in &players {
                             ui.selectable_value(&mut selected, Some(name.as_str()), name);
                         }
-                        if selected != self.mpris_player.as_deref() {
-                            self.mpris_player = selected.map(str::to_owned);
-                            music.select(self.mpris_player.clone());
+                        if selected != self.music_player.as_deref() {
+                            self.music_player = selected.map(str::to_owned);
+                            music.select(self.music_player.clone());
                         }
                     });
                 label(ui, music.status());

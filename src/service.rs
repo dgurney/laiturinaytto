@@ -162,8 +162,8 @@ pub enum Mode {
 pub enum Source {
     Loop,
     Hsl(Box<Live>),
-    #[cfg(target_os = "linux")]
-    Mpris(Box<crate::music::Music>),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    NowPlaying(Box<crate::music::Music>),
 }
 
 impl Source {
@@ -370,8 +370,8 @@ impl Platform {
                 self.mode = Mode::Boot(time);
                 match &mut self.source {
                     Source::Hsl(live) => live.poll(),
-                    #[cfg(target_os = "linux")]
-                    Source::Mpris(music) => music.poll(),
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    Source::NowPlaying(music) => music.poll(),
                     Source::Loop => {}
                 }
                 return None;
@@ -387,8 +387,8 @@ impl Platform {
                 live.advance(dt);
                 return None;
             }
-            #[cfg(target_os = "linux")]
-            Source::Mpris(music) => {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Source::NowPlaying(music) => {
                 music.advance(dt);
                 return None;
             }
@@ -474,8 +474,8 @@ impl Platform {
             Mode::Service => {
                 match &self.source {
                     Source::Hsl(live) => return live.station.display(),
-                    #[cfg(target_os = "linux")]
-                    Source::Mpris(music) => return music.link.display().clone(),
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    Source::NowPlaying(music) => return music.display(),
                     Source::Loop => {}
                 }
                 let mut result = self.machine.display().clone();
@@ -503,10 +503,8 @@ impl Platform {
             Mode::Service => {
                 match &self.source {
                     Source::Hsl(live) => return live.station.wake_after(),
-                    #[cfg(target_os = "linux")]
-                    Source::Mpris(music) => {
-                        return if music.link.busy() { 0. } else { f64::INFINITY };
-                    }
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    Source::NowPlaying(music) => return music.wake_after(),
                     Source::Loop => {}
                 }
                 if self.schedule.paused && !self.flashing() && !self.machine.busy() {

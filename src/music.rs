@@ -1,14 +1,17 @@
-//! Read the session bus off the UI thread. Only T and N packets reach the sign.
-use crate::machine::{Machine, Packet};
-use dbus::{
-    arg::{PropMap, prop_cast},
-    blocking::{Connection, stdintf::org_freedesktop_dbus::Properties},
-};
+//! Read desktop players off the UI thread. Only T and N packets reach the sign.
+#[cfg_attr(target_os = "linux", path = "music/mpris.rs")]
+#[cfg_attr(target_os = "macos", path = "music/macos.rs")]
+mod backend;
+
+use crate::machine::{Display, Machine, Packet};
+use backend::Reader;
+pub use backend::player_name;
 use icu_normalizer::{
     ComposingNormalizer,
     properties::{CanonicalCombiningClassMap, CanonicalDecomposition, Decomposed},
 };
 use std::{
+    cmp::Ordering,
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -23,40 +26,29 @@ struct Track {
     rate: f64,
 }
 
-fn seconds(properties: &PropMap, key: &str) -> Option<f64> {
-    let micros = *prop_cast::<i64>(properties, key)?;
-    (micros >= 0).then_some(micros as f64 / 1_000_000.)
-}
-
 impl Track {
+    fn new(
+        player: &str,
+        lines: [String; 2],
+        position: Option<f64>,
+        length: Option<f64>,
+        rate: f64,
+    ) -> Self {
+        let state = if rate == 0. { "Paused" } else { "Playing" };
+        Self {
+            status: format!("{state} · {player}"),
+            lines,
+            position: position.filter(|&s| s >= 0.),
+            length: length.filter(|&s| s > 0.),
+            rate,
+        }
+    }
+
     fn idle(status: impl Into<String>) -> Self {
         Self {
             status: status.into(),
             ..Self::default()
         }
-    }
-
-    fn read(player: &str, properties: &PropMap) -> Option<Self> {
-        let state = prop_cast::<String>(properties, "PlaybackStatus")?;
-        let rate = match state.as_str() {
-            "Playing" => prop_cast::<f64>(properties, "Rate").copied().unwrap_or(1.),
-            "Paused" => 0.,
-            _ => return None,
-        };
-        let metadata = prop_cast::<PropMap>(properties, "Metadata")?;
-        let title = prop_cast::<String>(metadata, "xesam:title")
-            .cloned()
-            .unwrap_or_default();
-        let artists = prop_cast::<Vec<String>>(metadata, "xesam:artist")
-            .map(|names| names.join(", "))
-            .unwrap_or_default();
-        Some(Self {
-            status: format!("{state} · {player}"),
-            lines: [title, artists],
-            position: seconds(properties, "Position"),
-            length: seconds(metadata, "mpris:length").filter(|&v| v > 0.),
-            rate,
-        })
     }
 
     fn times(&self, age: f64) -> [Option<u64>; 2] {
@@ -69,33 +61,6 @@ impl Track {
         // Each panel fits up to 999:59.
         [position, self.length].map(|time| time.filter(|&s| s < 60_000.).map(|s| s as u64))
     }
-}
-
-pub const PREFIX: &str = "org.mpris.MediaPlayer2.";
-const TIMEOUT: Duration = Duration::from_millis(500);
-
-fn read_bus(
-    bus: &Connection,
-    selected: Option<&str>,
-    previous: &mut Option<String>,
-) -> Result<(Vec<String>, Track), dbus::Error> {
-    let daemon = bus.with_proxy("org.freedesktop.DBus", "/org/freedesktop/DBus", TIMEOUT);
-    let (names,): (Vec<String>,) = daemon.method_call("org.freedesktop.DBus", "ListNames", ())?;
-    let mut players: Vec<_> = names
-        .iter()
-        .filter_map(|name| name.strip_prefix(PREFIX).map(str::to_owned))
-        .collect();
-    players.sort_unstable();
-    let track = current(&players, selected, previous, |name| {
-        let player = bus.with_proxy(
-            format!("{PREFIX}{name}"),
-            "/org/mpris/MediaPlayer2",
-            TIMEOUT,
-        );
-        let props = player.get_all("org.mpris.MediaPlayer2.Player").ok()?;
-        Track::read(name, &props)
-    });
-    Ok((players, track))
 }
 
 fn current(
@@ -130,7 +95,7 @@ fn current(
             Track::idle(format!("Waiting for {name} to connect"))
         }
         Some(name) => Track::idle(format!("Waiting for {name} to start playback")),
-        None => Track::idle("Waiting for an MPRIS player to start playback"),
+        None => Track::idle("Waiting for a player to start playback"),
     }
 }
 
@@ -146,6 +111,8 @@ struct Feed {
     latest: Option<Sample>,
 }
 
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
 fn listen(selected: Option<String>) -> Arc<Mutex<Feed>> {
     let feed = Arc::new(Mutex::new(Feed {
         selected,
@@ -153,23 +120,28 @@ fn listen(selected: Option<String>) -> Arc<Mutex<Feed>> {
     }));
     let receiver = Arc::downgrade(&feed);
     thread::spawn(move || {
-        let mut connection = Connection::new_session();
+        let mut reader = None;
         let mut previous = None;
         while let Some(slot) = receiver.upgrade() {
+            let players = match &mut reader {
+                Some(source) => Ok(source),
+                None => Reader::connect().map(|source| reader.insert(source)),
+            }
+            .and_then(|source| source.players().map(|names| (source, names)));
             let selected = slot.lock().unwrap().selected.clone();
-            let result = match &connection {
-                Ok(bus) => {
-                    read_bus(bus, selected.as_deref(), &mut previous).map_err(|e| e.to_string())
+            let (names, track) = match players {
+                Ok((source, mut names)) => {
+                    names.sort_unstable();
+                    let track = current(&names, selected.as_deref(), &mut previous, |name| {
+                        source.track(name)
+                    });
+                    (names, track)
                 }
-                Err(error) => Err(error.to_string()),
+                Err(error) => {
+                    reader = None;
+                    (vec![], Track::idle(format!("{error} · retrying")))
+                }
             };
-            let (names, track) = result.unwrap_or_else(|error| {
-                connection = Connection::new_session();
-                (
-                    vec![],
-                    Track::idle(format!("Cannot read the session bus · {error} · retrying")),
-                )
-            });
             {
                 let mut feed = slot.lock().unwrap();
                 feed.players = names;
@@ -182,7 +154,11 @@ fn listen(selected: Option<String>) -> Arc<Mutex<Feed>> {
                 });
             }
             drop(slot);
-            thread::sleep(Duration::from_millis(500));
+            if reader.is_none() {
+                thread::sleep(Duration::from_secs(5));
+            } else if cfg!(target_os = "linux") {
+                thread::sleep(POLL_INTERVAL);
+            }
         }
     });
     feed
@@ -331,13 +307,14 @@ fn panel(seconds: Option<u64>) -> String {
 }
 
 pub struct Music {
-    pub link: Machine,
+    link: Machine,
     feed: Arc<Mutex<Feed>>,
     sample: Sample,
     rows: [Scroll; 2],
     sent: [String; 2],
     last_was_scroll: bool,
     times: [Option<u64>; 2],
+    visible_panel: [u32; 48],
 }
 
 impl Music {
@@ -350,14 +327,26 @@ impl Music {
             link: Machine::boot(),
             feed,
             sample: Sample {
-                track: Track::idle("Looking for MPRIS players…"),
+                track: Track::idle("Looking for media players…"),
                 at: Instant::now(),
             },
             rows: Default::default(),
             last_was_scroll: false,
             sent: Default::default(),
             times: [None; 2],
+            visible_panel: [0; 48],
         }
+    }
+
+    pub fn display(&self) -> Display {
+        Display {
+            lines: self.link.display().lines,
+            info: self.visible_panel,
+        }
+    }
+
+    pub fn wake_after(&self) -> f64 {
+        if self.link.busy() { 0. } else { f64::INFINITY }
     }
 
     pub fn players(&self) -> Vec<String> {
@@ -406,6 +395,17 @@ impl Music {
         }
 
         let track = &self.sample.track;
+        let times = track.times(self.sample.at.elapsed().as_secs_f64());
+        // A pause or a fresh position can invalidate a prediction in flight.
+        // Don't flash digits that the next packet will immediately undo.
+        let valid = match self.times[0].cmp(&times[0]) {
+            Ordering::Less => track.rate > 0.,
+            Ordering::Greater => track.rate < 0.,
+            Ordering::Equal => true,
+        };
+        if valid {
+            self.visible_panel = self.link.display().info;
+        }
         let blank = track.lines.iter().all(String::is_empty)
             && track.position.is_none()
             && track.length.is_none();
@@ -428,7 +428,6 @@ impl Music {
 
         // Move only when the modem is free. Give the time panel a turn
         // between steps, and take the most overdue row first.
-        let times = track.times(self.sample.at.elapsed().as_secs_f64());
         if (!self.last_was_scroll || times == self.times)
             && let Some(row) = (0..2)
                 .filter(|&i| self.rows[i].due())
@@ -448,17 +447,12 @@ impl Music {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dbus::arg::{RefArg, Variant};
 
     fn feed(latest: Option<Sample>) -> Arc<Mutex<Feed>> {
         Arc::new(Mutex::new(Feed {
             latest,
             ..Feed::default()
         }))
-    }
-
-    fn property(value: impl RefArg + 'static) -> Variant<Box<dyn RefArg>> {
-        Variant(Box::new(value))
     }
 
     #[test]
@@ -524,36 +518,6 @@ mod tests {
         let stopped = current(&players, selected, &mut previous, |_| None);
         assert!(stopped.lines.iter().all(String::is_empty));
         assert!(stopped.status.contains("vlc.instance2"));
-    }
-
-    #[test]
-    fn metadata_and_position_at_latch() {
-        let metadata = PropMap::from([
-            ("xesam:title".into(), property("Lähtö".to_owned())),
-            (
-                "xesam:artist".into(),
-                property(vec!["Åke".to_owned(), "Örjan".to_owned()]),
-            ),
-            ("mpris:length".into(), property(375_600_000_i64)),
-        ]);
-        let mut properties = PropMap::from([
-            ("PlaybackStatus".into(), property("Playing".to_owned())),
-            ("Metadata".into(), property(metadata)),
-            ("Position".into(), property(74_800_000_i64)),
-        ]);
-        let read = |props: &PropMap| Track::read("test", props).unwrap();
-        let track = read(&properties);
-        assert_eq!(track.lines, ["Lähtö", "Åke, Örjan"]);
-        assert_eq!(track.times(0.1), [Some(76), Some(375)]);
-        assert_eq!(track.times(400.), [Some(375), Some(375)]);
-        properties.insert("Rate".into(), property(2.0_f64));
-        assert_eq!(read(&properties).times(0.1), [Some(77), Some(375)]);
-        properties.insert("PlaybackStatus".into(), property("Paused".to_owned()));
-        assert_eq!(read(&properties).times(30.), [Some(74), Some(375)]);
-        properties.remove("Position");
-        assert_eq!(read(&properties).times(0.), [None, Some(375)]);
-        properties.insert("PlaybackStatus".into(), property("Stopped".to_owned()));
-        assert!(Track::read("test", &properties).is_none());
     }
 
     #[test]
@@ -839,12 +803,12 @@ mod tests {
 
         let music = Music::with_feed(feed(None));
         let mut platform = Platform::new(Schedule::default());
-        platform.source = Source::Mpris(Box::new(music));
+        platform.source = Source::NowPlaying(Box::new(music));
         platform.wait_for_modem();
         platform.advance(185.);
         assert_eq!(platform.frame(), Machine::boot().departure(1, 0, 0));
         platform.mode = Mode::Service;
-        assert!(matches!(platform.source, Source::Mpris(_)));
+        assert!(matches!(platform.source, Source::NowPlaying(_)));
         assert_eq!(platform.frame(), crate::machine::Display::default());
     }
 
@@ -880,6 +844,64 @@ mod tests {
             ]
         );
         assert_ne!(music.link.display().info, [0; 48]);
+    }
+
+    #[test]
+    fn a_pause_or_correction_during_transfer_does_not_flash_stale_predictions() {
+        let source = feed(None);
+        let mut music = Music::with_feed(source.clone());
+        let update = |position, rate| {
+            source.lock().unwrap().latest = Some(Sample {
+                track: Track {
+                    position: Some(position),
+                    length: Some(299.),
+                    rate,
+                    ..Track::default()
+                },
+                at: Instant::now(),
+            });
+        };
+        update(15., 0.);
+        music.advance(0.);
+        music.advance(1.2);
+        let mut rom = Machine::boot();
+        let paused = rom.text(0, "  0:15", 'n', 'l');
+        assert_eq!(music.display().info[..24], paused[..24]);
+
+        update(15., 1.);
+        music.advance(0.);
+        assert_eq!(music.times[0], Some(16));
+        update(15.35, 0.);
+        music.advance(1.2);
+        assert_eq!(
+            music.link.display().info[..24],
+            rom.text(0, "  0:16", 'n', 'l')[..24]
+        );
+        assert_eq!(music.display().info[..24], paused[..24]);
+        music.advance(1.2);
+        assert_eq!(music.display().info[..24], paused[..24]);
+
+        update(16.9, 1.);
+        music.advance(0.);
+        assert_eq!(music.times[0], Some(18));
+        update(16., 1.);
+        music.advance(1.2);
+        assert_eq!(music.times[0], Some(17));
+        assert_eq!(music.display().info[..24], paused[..24]);
+        update(17.2, 1.);
+        music.advance(1.2);
+        assert_eq!(
+            music.display().info[..24],
+            rom.text(0, "  0:17", 'n', 'l')[..24]
+        );
+
+        update(0., 0.);
+        music.advance(1.2);
+        music.advance(1.2);
+        assert_eq!(
+            music.display().info[..24],
+            rom.text(0, "  0:00", 'n', 'l')[..24]
+        );
     }
 
     #[test]

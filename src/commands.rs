@@ -22,7 +22,8 @@ pub const HELP: &str = r#"Laiturinäyttö • Helsinki metro
   laiturinaytto --probe          Trace stdin in simulated time, without a window
   laiturinaytto --live           Kontula, platform 2 · HSL westbound service
   laiturinaytto --live-two       Kontula, platform 2 · next two departures
-  laiturinaytto --mpris [PLAYER] Now playing from Linux, e.g. --mpris audacious
+  laiturinaytto --now-playing [PLAYER]  Track details on macOS and Linux
+  laiturinaytto --mpris [PLAYER] Linux alias for --now-playing
   laiturinaytto --demo [FILE]    Play sooda's demo from a local ZIP, HEX, or BIN
   laiturinaytto --export-audio DIRECTORY
 
@@ -31,7 +32,8 @@ Space pauses departures, N advances, A announces, B blanks, F11 toggles fullscre
 
 --stdin accepts one command per line
   live, live-two, loop             HSL bilingual, next two departures, or manual loop
-  mpris [PLAYER]                   Follow a Linux player by name or omit for automatic
+  now-playing [PLAYER]             macOS bundle ID or Linux MPRIS name, omit for automatic
+  mpris [PLAYER]                   Linux alias for now-playing
   show NUMBER [MIN:SEC [TRAIN]]    EEPROM message, optional duration and symbol 0–6
   text Top|Bottom                  Write two lines in the ROM font
   scroll Top|Bottom                Scroll arbitrary text
@@ -58,8 +60,8 @@ Command-line sessions do not overwrite saved controls."#;
 
 pub enum Command {
     Live(Layout),
-    #[cfg(target_os = "linux")]
-    Mpris(Option<String>),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    NowPlaying(Option<String>),
     Loop,
     Demo(Option<std::path::PathBuf>),
     Show(u8, Option<(u8, u8)>, Option<u8>),
@@ -129,17 +131,15 @@ pub fn parse(input: &str) -> Result<Command, String> {
     Ok(match verb {
         "live" if value.is_empty() => Command::Live(Layout::Bilingual),
         "live-two" if value.is_empty() => Command::Live(Layout::TwoDepartures),
-        #[cfg(target_os = "linux")]
-        "mpris" if value.is_empty() => Command::Mpris(None),
-        #[cfg(target_os = "linux")]
-        "mpris" => {
-            let prefix = crate::music::PREFIX;
-            let name = value.strip_prefix(prefix).unwrap_or(value);
-            dbus::strings::BusName::new(format!("{prefix}{name}")).map_err(|_| bad())?;
-            Command::Mpris(Some(name.into()))
-        }
-        #[cfg(not(target_os = "linux"))]
-        "mpris" => return Err("MPRIS requires Linux".into()),
+        "mpris" if !cfg!(target_os = "linux") => return Err("MPRIS requires Linux".into()),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        "now-playing" | "mpris" => Command::NowPlaying(if value.is_empty() {
+            None
+        } else {
+            Some(crate::music::player_name(value).ok_or_else(bad)?.into())
+        }),
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        "now-playing" => return Err("Now playing requires macOS or Linux".into()),
         "loop" if value.is_empty() => Command::Loop,
         "demo" => Command::Demo((!value.is_empty()).then(|| value.into())),
         "show" => {
@@ -307,6 +307,37 @@ mod tests {
     }
 
     #[test]
+    fn now_playing_commands() {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert!(matches!(
+            parse("now-playing"),
+            Ok(Command::NowPlaying(None))
+        ));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(matches!(parse("mpris"), Ok(Command::NowPlaying(None))));
+            for cmd in [
+                "now-playing vlc.instance42",
+                "mpris vlc.instance42",
+                "mpris org.mpris.MediaPlayer2.vlc.instance42",
+            ] {
+                assert!(
+                    matches!(parse(cmd), Ok(Command::NowPlaying(Some(name))) if name == "vlc.instance42")
+                );
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                matches!(parse("now-playing com.apple.Music"), Ok(Command::NowPlaying(Some(name))) if name == "com.apple.Music")
+            );
+            assert!(parse("mpris").is_err());
+        }
+        assert!(parse("now-playing two players").is_err());
+        assert!(parse("mpris two players").is_err());
+    }
+
+    #[test]
     fn command_validation() {
         assert!(matches!(
             parse("live"),
@@ -316,18 +347,6 @@ mod tests {
             parse("live-two"),
             Ok(Command::Live(Layout::TwoDepartures))
         ));
-        #[cfg(target_os = "linux")]
-        {
-            assert!(matches!(parse("mpris"), Ok(Command::Mpris(None))));
-            for cmd in [
-                "mpris vlc.instance42",
-                "mpris org.mpris.MediaPlayer2.vlc.instance42",
-            ] {
-                assert!(
-                    matches!(parse(cmd), Ok(Command::Mpris(Some(name))) if name == "vlc.instance42")
-                );
-            }
-        }
         assert!(matches!(parse("loop"), Ok(Command::Loop)));
         assert!(matches!(parse("demo"), Ok(Command::Demo(None))));
         assert!(
@@ -342,7 +361,6 @@ mod tests {
             Ok(Command::Say(Phrase { message: 20, .. }))
         ));
         for cmd in [
-            "mpris two players",
             "show 27",
             "show 09",
             "show 1 4:60",

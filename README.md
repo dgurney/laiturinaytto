@@ -58,7 +58,7 @@ Press `F1` to choose a mode or pass a flag at launch. Command-line sessions use 
 - **Departure loop** (default) cycles through your chosen stations and service messages. You can also scroll text, play announcements, and edit pixels. Drop a PNG onto the sign to convert it to 120 × 16.
 - **[Original controller](#original-controller)** accepts station commands (`--packet`, `--modem-scroll`, or `--modem-image`) and runs the built-in self-test (`--diagnostics`).
 - **Live HSL departures** show westbound trains at Kontula platform 2 (H0044, stop `1473602`). Choose a bilingual display (`--live`) or two departures in Finnish (`--live-two`). HSL's GTFS and GTFS-RT feeds need no API key. The app downloads about 88 MB on first use and caches Kontula trips daily.
-- **Now playing** (`--mpris`, Linux) shows track details from an MPRIS player. Under **Departures → Now playing → Player**, **Automatic** prefers a playing app over a paused one and keeps the current app on a tie. Choose a specific player to follow it even when paused. If it disconnects, the sign stays blank until the same player name returns.
+- **Now playing** (`--now-playing`, macOS and Linux) shows the title and artist, with elapsed time and duration on the minutes panel when available. Under **Departures → Now playing → Player**, **Automatic** prefers a playing app over a paused one and keeps the current app on a tie. Choose a specific player to follow it even when paused. If it disconnects, the sign stays blank until the same player returns.
 - **Assembly 2013 demo** (`--demo FILE`) plays sooda's *[next train takes no passengers](https://www.pouet.net/prod.php?which=61659)*. Drop the release ZIP onto the sign or [load the ZIP, `demo.hex`, or converted binary](roms/README.md#assembly-2013-demo).
 
 ## CLI and scripting
@@ -83,7 +83,9 @@ target/release/laiturinaytto --export-audio ./announcements
 } | target/release/laiturinaytto --stdin
 ```
 
-- `mpris audacious` selects a player by the name shown in the picker. You can also use its full D-Bus name, such as `org.mpris.MediaPlayer2.audacious`. Use `mpris` alone to return to automatic selection. The same names work at launch with `--mpris audacious`.
+- `now-playing PLAYER` follows the player shown in the picker. Omit `PLAYER` to return to automatic selection. The same names work at launch with `--now-playing PLAYER`.
+  - On **macOS**, use the app’s bundle ID, such as `now-playing com.apple.Music`. Players must report playback to macOS. Laiturinäyttö uses the system’s `osascript` to read the private MediaRemote framework, which can change with macOS updates.
+  - On **Linux**, use an MPRIS name such as `now-playing audacious` or `now-playing org.mpris.MediaPlayer2.audacious`. The original `mpris` command and `--mpris` flag still work.
 - `show NUMBER [MIN:SEC [TRAIN]]` selects a station (`11`–`26`, plus `01` for Ruoholahti) or service message (`03`–`08`). Use `0` to hide the train, `1`–`3` for two cars (left, centre, right), `4`–`5` for four cars (left, right), or `6` for six cars.
 - `say CODE` plays `RL` (Ruoholahti), `KP` (Kamppi), `IK` (Itäkeskus), `MM` (Mellunmäki), `VS` (Vuosaari), or `S1` (no passengers).
 - `frame BITS` takes 5,520 unpadded bits in three groups of 96, 96, and 48 columns (upper, lower, auxiliary). In each group, send 12 upper bits per column right to left, then 11 lower bits per column left to right, least significant bit first.

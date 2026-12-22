@@ -7,7 +7,7 @@ mod face;
 mod hsl;
 mod live;
 mod machine;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod music;
 mod service;
 mod speech;
@@ -54,8 +54,8 @@ struct App {
     face: Face,
     appearance: Appearance,
     platform: Platform,
-    #[cfg(target_os = "linux")]
-    mpris_player: Option<String>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    music_player: Option<String>,
     draft: Custom,
     clock: Clock,
     demo: Option<demo::Player>,
@@ -81,8 +81,8 @@ impl App {
     fn new(settings: Settings, persist: bool, input: Option<Receiver<Command>>) -> Self {
         Self {
             platform: Platform::new(settings.schedule),
-            #[cfg(target_os = "linux")]
-            mpris_player: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            music_player: None,
             appearance: settings.appearance,
             face: Face::default(),
             draft: settings.draft,
@@ -189,13 +189,13 @@ impl App {
                 }
                 self.show_service();
             }
-            #[cfg(target_os = "linux")]
-            Command::Mpris(player) => {
-                self.mpris_player = player.clone();
-                if let Source::Mpris(music) = &mut self.platform.source {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Command::NowPlaying(player) => {
+                self.music_player = player.clone();
+                if let Source::NowPlaying(music) = &mut self.platform.source {
                     music.select(player);
                 } else {
-                    self.platform.source = Source::Mpris(Box::new(music::Music::new(player)));
+                    self.platform.source = Source::NowPlaying(Box::new(music::Music::new(player)));
                 }
                 self.show_service();
             }
@@ -575,9 +575,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--live" | "--live-two" | "--read" | "--diagnostics" => {
                 queue.push(commands::parse(&arg[2..])?)
             }
-            "--mpris" => {
+            "--now-playing" | "--mpris" => {
                 let name = args.next_if(|s| !s.starts_with('-')).unwrap_or_default();
-                queue.push(commands::parse(&format!("mpris {name}"))?);
+                queue.push(commands::parse(&format!("{} {name}", &arg[2..]))?);
             }
             "--demo" => {
                 let path = args.next_if(|s| !s.starts_with('-')).map(PathBuf::from);
