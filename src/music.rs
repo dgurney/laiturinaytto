@@ -11,7 +11,6 @@ use icu_normalizer::{
     properties::{CanonicalCombiningClassMap, CanonicalDecomposition, Decomposed},
 };
 use std::{
-    cmp::Ordering,
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -52,14 +51,21 @@ impl Track {
     }
 
     fn times(&self, age: f64) -> [Option<u64>; 2] {
-        // Measured time from sending T to the auxiliary LCD latch at 600 baud.
-        let delay = if self.length.is_some() { 1.18 } else { 1.04 };
-        let position = self.position.map(|p| {
-            let at_latch = p + self.rate * (age + delay);
-            at_latch.min(self.length.unwrap_or(f64::INFINITY))
-        });
         // Each panel fits up to 999:59.
-        [position, self.length].map(|time| time.filter(|&s| s < 60_000.).map(|s| s as u64))
+        let seconds = |s: f64| (s < 60_000.).then_some(s as u64);
+        let length = self.length.and_then(seconds);
+        let position = self.position.and_then(|p| {
+            let now = p + self.rate * age;
+            // Measured time from sending the T packet to the LCD update at 600 baud.
+            let delay = match length {
+                Some(..600) => 1.133,
+                Some(_) => 1.18,
+                None if now < 600. => 0.988,
+                None => 1.01,
+            };
+            seconds((now + self.rate * delay).min(self.length.unwrap_or(f64::INFINITY)))
+        });
+        [position, length]
     }
 }
 
@@ -166,6 +172,7 @@ fn listen(selected: Option<String>) -> Arc<Mutex<Feed>> {
 
 const STEP: usize = 3;
 const HOLD: f64 = 5.;
+const REPEAT_HOLD: f64 = 30.;
 const INTERVAL: f64 = 2.5;
 
 fn display_text(line: &str) -> Vec<char> {
@@ -276,8 +283,15 @@ impl Scroll {
                     high = mid;
                 }
             }
-            self.end = start + low - 1;
-            self.visible = window[..low].iter().collect();
+            // End on a word boundary unless that leaves much of the row empty.
+            let fit = low - 1;
+            let count = rest[..=fit]
+                .iter()
+                .rposition(|&c| c == ' ')
+                .filter(|&i| i * 3 >= fit * 2)
+                .unwrap_or(fit);
+            self.end = start + count;
+            self.visible = window[..=count].iter().collect();
         }
         self.wait = if start == 0 || self.end == self.text.len() {
             HOLD
@@ -293,17 +307,39 @@ impl Scroll {
     fn step(&mut self) {
         if self.end == self.text.len() {
             self.show(0);
-        } else {
-            self.show(self.start + STEP);
+            return;
+        }
+        // Prefer word starts in the first half. Skip steps that reveal no new text.
+        let end = self.end;
+        while self.end <= end {
+            let visible = &self.text[self.start..self.end];
+            let shift = visible
+                .windows(2)
+                .take(visible.len() / 2)
+                .position(|pair| pair[0] == ' ' && pair[1] != ' ')
+                .map_or(STEP, |i| i + 1);
+            self.show(self.start + shift);
         }
     }
 }
 
-fn panel(seconds: Option<u64>) -> String {
-    match seconds {
-        Some(s) => format!("{:3}:{:02}", s / 60, s % 60),
+fn time_packet(times: [Option<u64>; 2]) -> Packet {
+    // The spaced layout centres M:SS with one space. Longer times need the
+    // normal layout so the digits fit within each 24-column module.
+    let (font, width) = if times.iter().flatten().all(|&s| s < 600) {
+        ('s', 2)
+    } else {
+        ('n', 3)
+    };
+    let [mut text, duration] = times.map(|value| match value {
+        Some(s) => format!("{:width$}:{:02}", s / 60, s % 60),
         None => String::new(),
+    });
+    if !duration.is_empty() {
+        text.push('\t');
+        text.push_str(&duration);
     }
+    Packet::text(2, &text, font, 'l')
 }
 
 pub struct Music {
@@ -312,9 +348,8 @@ pub struct Music {
     sample: Sample,
     rows: [Scroll; 2],
     sent: [String; 2],
-    last_was_scroll: bool,
+    clock_writes_due: u8,
     times: [Option<u64>; 2],
-    visible_panel: [u32; 48],
 }
 
 impl Music {
@@ -331,18 +366,14 @@ impl Music {
                 at: Instant::now(),
             },
             rows: Default::default(),
-            last_was_scroll: false,
             sent: Default::default(),
+            clock_writes_due: 0,
             times: [None; 2],
-            visible_panel: [0; 48],
         }
     }
 
     pub fn display(&self) -> Display {
-        Display {
-            lines: self.link.display().lines,
-            info: self.visible_panel,
-        }
+        self.link.display().clone()
     }
 
     pub fn wake_after(&self) -> f64 {
@@ -383,6 +414,10 @@ impl Music {
     }
 
     pub fn advance(&mut self, dt: f64) {
+        self.advance_at(dt, Instant::now());
+    }
+
+    fn advance_at(&mut self, dt: f64, now: Instant) {
         // Only run the ROM during transfers so its idle screen never replaces
         // the track or a blank display. Scrolling still uses real time.
         self.link.advance_pending(dt);
@@ -394,26 +429,15 @@ impl Music {
             return;
         }
 
-        let track = &self.sample.track;
-        let times = track.times(self.sample.at.elapsed().as_secs_f64());
-        // A pause or a fresh position can invalidate a prediction in flight.
-        // Don't flash digits that the next packet will immediately undo.
-        let valid = match self.times[0].cmp(&times[0]) {
-            Ordering::Less => track.rate > 0.,
-            Ordering::Greater => track.rate < 0.,
-            Ordering::Equal => true,
-        };
-        if valid {
-            self.visible_panel = self.link.display().info;
-        }
-        let blank = track.lines.iter().all(String::is_empty)
-            && track.position.is_none()
-            && track.length.is_none();
-        let was_blank = self.sent.iter().all(String::is_empty) && self.times == [None; 2];
-        if blank && !was_blank {
+        let age = now.duration_since(self.sample.at).as_secs_f64();
+        let times = self.sample.track.times(age);
+        if times == [None; 2]
+            && self.rows.iter().all(|row| row.visible.is_empty())
+            && (self.times != times || self.sent.iter().any(|text| !text.is_empty()))
+        {
             self.link.transmit(Packet::parse("0200400N").unwrap());
             self.sent = Default::default();
-            self.times = [None; 2];
+            self.times = times;
             return;
         }
 
@@ -426,20 +450,28 @@ impl Music {
             }
         }
 
-        // Move only when the modem is free. Give the time panel a turn
-        // between steps, and take the most overdue row first.
-        if (!self.last_was_scroll || times == self.times)
+        // Leave the link to the timer for three updates between scroll steps.
+        // Paused players and streams without positions can scroll at full speed.
+        let clock_first = self.clock_writes_due > 0 || self.sample.track.rate == 0.;
+        if (!clock_first || times == self.times)
             && let Some(row) = (0..2)
                 .filter(|&i| self.rows[i].due())
                 .min_by(|&a, &b| self.rows[a].wait.total_cmp(&self.rows[b].wait))
         {
             self.rows[row].step();
-            self.send_row(row);
-            self.last_was_scroll = true;
-        } else if self.times != times {
-            self.link.transmit(Packet::panels(times.map(panel)));
+            if self.rows[row].start == 0 && self.sample.track.rate != 0. && times[0].is_some() {
+                self.rows[row].wait = REPEAT_HOLD;
+            }
+            if self.rows[row].visible != self.sent[row] {
+                self.send_row(row);
+                self.clock_writes_due = 3;
+                return;
+            }
+        }
+        if times != self.times {
+            self.link.transmit(time_packet(times));
             self.times = times;
-            self.last_was_scroll = false;
+            self.clock_writes_due = self.clock_writes_due.saturating_sub(1);
         }
     }
 }
@@ -711,6 +743,20 @@ mod tests {
     }
 
     #[test]
+    fn scroll_keeps_words_in_view_while_revealing_the_rest_of_the_title() {
+        let mut row = Scroll::new("The long and winding road to Helsinki");
+        for expected in [
+            " The long and winding road",
+            " long and winding road to",
+            " winding road to Helsinki",
+        ] {
+            assert_eq!(row.visible, expected);
+            row.step();
+        }
+        assert_eq!(row.start, 0);
+    }
+
+    #[test]
     fn scroll_updates_only_the_long_row_without_a_time_source() {
         let source = feed(Some(Sample {
             track: Track {
@@ -721,8 +767,8 @@ mod tests {
         }));
         let mut music = Music::with_feed(source);
         let mut rom = Machine::boot();
-        let first = rom.text(0, " Signals from outer space ", '0', 'l');
-        let second = rom.text(0, " nals from outer space", '0', 'l');
+        let first = rom.text(0, " Signals from outer space", '0', 'l');
+        let second = rom.text(0, " outer space tonight", '0', 'l');
         let artist = rom.text(1, " Artist", '0', 'l');
         music.advance(0.);
         music.advance(2.);
@@ -739,62 +785,138 @@ mod tests {
     }
 
     #[test]
-    fn both_rows_scroll_without_starving_the_clock_or_skipping_a_step() {
+    fn a_pause_takes_priority_over_a_due_scroll_and_a_new_track_replaces_it() {
         let source = feed(None);
         let mut music = Music::with_feed(source.clone());
-        let mut starts = [0; 2];
-        let mut changes = [0; 2];
-        let mut last_time = 0;
-        for tick in 0..=250 {
-            if tick % 5 == 0 {
-                source.lock().unwrap().latest = Some(Sample {
-                    track: Track {
-                        lines: [
-                            "The long and winding road to Helsinki".into(),
-                            "Åke Österman, The Midnight Orchestra".into(),
-                        ],
-                        position: Some(tick as f64 / 10.),
-                        length: Some(240.),
-                        ..Track::default()
-                    },
-                    at: Instant::now(),
-                });
-            }
-            music.advance(0.1);
-            for (row, scroll) in music.rows.iter().enumerate() {
-                if starts[row] != scroll.start {
-                    assert_eq!(scroll.start, starts[row] + STEP);
-                    starts[row] = scroll.start;
-                    changes[row] += 1;
-                }
-            }
-            if let Some(position) = music.times[0] {
-                assert!(position - last_time <= 4);
-                last_time = position;
-            }
-        }
-        assert!(changes.iter().all(|&count| count >= 3));
-        assert!(last_time >= 21);
-
-        source.lock().unwrap().latest = Some(Sample {
-            track: Track {
-                lines: ["New track".into(), "New artist".into()],
-                ..Track::default()
-            },
-            at: Instant::now(),
-        });
-        for _ in 0..4 {
-            music.advance(2.);
-        }
-        let mut rom = Machine::boot();
+        let start = Instant::now();
+        let title = "Signals from outer space tonight";
+        let update = |at, title: &str, position, rate| {
+            source.lock().unwrap().latest = Some(Sample {
+                track: Track::new("test", [title.into(), String::new()], position, None, rate),
+                at: start + Duration::from_secs(at),
+            });
+        };
+        update(0, title, Some(0.), 1.);
+        music.advance_at(0., start);
+        music.advance_at(2., start + Duration::from_secs(2));
+        update(10, title, Some(10.), 0.);
+        music.advance_at(8., start + Duration::from_secs(10));
+        music.advance_at(1., start + Duration::from_secs(11));
         assert_eq!(
-            music.link.display().lines,
-            [
-                rom.text(0, " New track", '0', 'l'),
-                rom.text(1, " New artist", '0', 'l'),
-            ]
+            music.display().info[..24],
+            Machine::boot().text(0, " 0:10", 's', 'l')[..24]
         );
-        assert_eq!(music.link.display().info, [0; 48]);
+        assert_eq!(music.sent[0], " outer space tonight");
+        update(12, "New track", None, 0.);
+        for at in [13, 15, 17] {
+            music.advance_at(2., start + Duration::from_secs(at));
+        }
+        assert_eq!(
+            music.display().lines[0],
+            Machine::boot().text(0, " New track", '0', 'l')
+        );
+        assert_eq!(music.display().info, [0; 48]);
+        assert!(!music.link.busy());
+    }
+
+    #[test]
+    fn scrolling_leaves_time_for_the_clock() {
+        let duration = Machine::boot().text(0, " 4:00", 's', 'l');
+        let digits: Vec<_> = (0..60)
+            .map(|s| Machine::boot().text(0, &format!(" 0:{s:02}"), 's', 'l'))
+            .collect();
+        for (lines, minimum, expected_changes) in [
+            (["Night Train", "Artist"], 50, [1, 1]),
+            (
+                [
+                    "The long and winding road to Helsinki",
+                    "Åke Österman, The Midnight Orchestra",
+                ],
+                37,
+                [5, 4],
+            ),
+        ] {
+            let start = Instant::now();
+            let source = feed(None);
+            let mut music = Music::with_feed(source.clone());
+            let mut last = Display::default();
+            let mut changes = [0; 2];
+            let mut shown = vec![];
+            for frame in 0..3600 {
+                let elapsed = frame as f64 / 60.;
+                let now = start + Duration::from_secs_f64(elapsed);
+                if frame % 30 == 0 {
+                    source.lock().unwrap().latest = Some(Sample {
+                        track: Track::new(
+                            "test",
+                            lines.map(String::from),
+                            Some(elapsed),
+                            Some(240.),
+                            1.,
+                        ),
+                        at: now,
+                    });
+                }
+                music.advance_at(if frame == 0 { 0. } else { 1. / 60. }, now);
+                let display = music.display();
+                if display.info != last.info {
+                    assert_eq!(display.info[24..], duration[..24]);
+                    let second = digits
+                        .iter()
+                        .position(|d| d[..24] == display.info[..24])
+                        .unwrap();
+                    // The LCD can change up to one frame after the predicted latch.
+                    assert!(
+                        (0.0..=1.02).contains(&(elapsed - second as f64)),
+                        "{elapsed} {second}"
+                    );
+                    shown.push(second);
+                }
+                for (i, row) in display.lines.iter().enumerate() {
+                    if row != &last.lines[i] {
+                        changes[i] += 1;
+                    }
+                }
+                last = display;
+            }
+            assert!(shown.len() >= minimum, "{shown:?}");
+            assert!(shown.is_sorted_by(|a, b| a < b));
+            assert_eq!(changes, expected_changes);
+        }
+    }
+
+    #[test]
+    fn single_digit_minutes_have_equal_margins_on_both_modules() {
+        let mut sign = Machine::boot();
+        sign.send(time_packet([Some(5), Some(240)]));
+        for panel in sign.display().info.chunks(24) {
+            assert_eq!(panel.iter().position(|&column| column != 0), Some(4));
+            assert_eq!(panel.iter().rposition(|&column| column != 0), Some(19));
+        }
+    }
+
+    #[test]
+    fn both_modules_fit_single_double_and_triple_digit_minutes() {
+        let mut sign = Machine::boot();
+        for (times, font, top, bottom) in [
+            ([Some(5), Some(240)], 's', " 0:05", " 4:00"),
+            ([Some(599), Some(754)], 'n', "  9:59", " 12:34"),
+            ([Some(600), Some(5999)], 'n', " 10:00", " 99:59"),
+            ([Some(600), Some(6000)], 'n', " 10:00", "100:00"),
+            ([Some(6000), Some(59999)], 'n', "100:00", "999:59"),
+            ([Some(6000), None], 'n', "100:00", ""),
+            ([Some(600), None], 'n', " 10:00", ""),
+            ([None, Some(240)], 's', "", " 4:00"),
+        ] {
+            sign.send(time_packet(times));
+            for (panel, text) in sign.display().info.chunks(24).zip([top, bottom]) {
+                assert_eq!(
+                    panel,
+                    &Machine::boot().text(0, text, font, 'l')[..24],
+                    "{times:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -818,7 +940,7 @@ mod tests {
         let mut music = Music::with_feed(source.clone());
         for dt in [165., 3600., 86_400.] {
             music.advance(dt);
-            assert_eq!(*music.link.display(), crate::machine::Display::default());
+            assert_eq!(music.display(), Display::default());
             assert!(!music.link.busy());
         }
 
@@ -843,69 +965,49 @@ mod tests {
                 rom.text(1, " Artist", '0', 'l'),
             ]
         );
-        assert_ne!(music.link.display().info, [0; 48]);
+        assert_ne!(music.display().info, [0; 48]);
     }
 
     #[test]
-    fn a_pause_or_correction_during_transfer_does_not_flash_stale_predictions() {
+    fn pause_and_seek_during_a_write_use_the_latest_position_next() {
         let source = feed(None);
         let mut music = Music::with_feed(source.clone());
-        let update = |position, rate| {
+        let start = Instant::now();
+        let update = |ms, position, rate| {
             source.lock().unwrap().latest = Some(Sample {
-                track: Track {
-                    position: Some(position),
-                    length: Some(299.),
-                    rate,
-                    ..Track::default()
-                },
-                at: Instant::now(),
+                track: Track::new("test", Default::default(), Some(position), None, rate),
+                at: start + Duration::from_millis(ms),
             });
         };
-        update(15., 0.);
-        music.advance(0.);
-        music.advance(1.2);
-        let mut rom = Machine::boot();
-        let paused = rom.text(0, "  0:15", 'n', 'l');
-        assert_eq!(music.display().info[..24], paused[..24]);
-
-        update(15., 1.);
-        music.advance(0.);
+        update(0, 15.4, 1.);
+        music.advance_at(0., start);
         assert_eq!(music.times[0], Some(16));
-        update(15.35, 0.);
-        music.advance(1.2);
-        assert_eq!(
-            music.link.display().info[..24],
-            rom.text(0, "  0:16", 'n', 'l')[..24]
-        );
+        update(100, 15.5, 0.);
+        music.advance_at(0.1, start + Duration::from_millis(100));
+        assert_eq!(music.display().info, [0; 48]);
+        music.advance_at(0.9, start + Duration::from_secs(1));
+        assert_eq!(music.times[0], Some(15));
+        music.advance_at(1., start + Duration::from_secs(2));
+        let paused = Machine::boot().text(0, " 0:15", 's', 'l');
         assert_eq!(music.display().info[..24], paused[..24]);
-        music.advance(1.2);
-        assert_eq!(music.display().info[..24], paused[..24]);
+        assert_eq!(music.display().info[24..], [0; 24]);
+        assert!(!music.link.busy());
 
-        update(16.9, 1.);
-        music.advance(0.);
-        assert_eq!(music.times[0], Some(18));
-        update(16., 1.);
-        music.advance(1.2);
-        assert_eq!(music.times[0], Some(17));
-        assert_eq!(music.display().info[..24], paused[..24]);
-        update(17.2, 1.);
-        music.advance(1.2);
+        update(2000, 95., 0.);
+        music.advance_at(0., start + Duration::from_secs(2));
+        update(2200, 45., 0.);
+        update(2300, 0., 0.);
+        music.advance_at(1., start + Duration::from_secs(3));
+        music.advance_at(1., start + Duration::from_secs(4));
         assert_eq!(
             music.display().info[..24],
-            rom.text(0, "  0:17", 'n', 'l')[..24]
+            Machine::boot().text(0, " 0:00", 's', 'l')[..24]
         );
-
-        update(0., 0.);
-        music.advance(1.2);
-        music.advance(1.2);
-        assert_eq!(
-            music.display().info[..24],
-            rom.text(0, "  0:00", 'n', 'l')[..24]
-        );
+        assert!(!music.link.busy());
     }
 
     #[test]
-    fn modem_latches_text_and_times_and_clears_on_stop() {
+    fn text_keeps_modem_timing_and_both_panels_clear_on_stop() {
         let source = feed(None);
         let mut music = Music::with_feed(source.clone());
         let update = |track| {
@@ -927,50 +1029,44 @@ mod tests {
         let length = rom.text(0, " 12:34", 'n', 'l');
         update(paused(Some(0.)));
         music.advance(0.);
+        assert_eq!(music.display(), Display::default());
         music.advance(0.5);
-        assert_eq!(*music.link.display(), crate::machine::Display::default());
+        assert_eq!(music.display().lines, [[0; 96]; 2]);
         music.advance(1.5);
-        assert_eq!(music.link.display().lines, [title, [0; 96]]);
+        assert_eq!(music.display().lines, [title, [0; 96]]);
         music.advance(2.);
-        assert_eq!(music.link.display().lines, [title, artists]);
+        assert_eq!(music.display().lines, [title, artists]);
         music.advance(1.17);
-        assert_eq!(music.link.display().info, [0; 48]);
+        assert_eq!(music.display().info, [0; 48]);
         music.advance(0.02);
-        assert_eq!(music.link.display().info[..24], elapsed[..24]);
-        assert_eq!(music.link.display().info[24..], length[..24]);
+        assert_eq!(music.display().info[..24], elapsed[..24]);
+        assert_eq!(music.display().info[24..], length[..24]);
 
-        let frame = music.link.display().clone();
-        for _ in 0..200 {
-            music.advance(1.);
-            assert_eq!(music.link.display(), &frame);
-        }
+        let frame = music.display();
         for dt in [165., 190., 86_400.] {
             music.advance(dt);
-            assert_eq!(music.link.display(), &frame);
+            assert_eq!(music.display(), frame);
             assert!(!music.link.busy());
         }
-        update(paused(Some(90.)));
-        music.advance(0.);
-        update(paused(Some(120.)));
-        music.advance(0.5);
         update(paused(Some(191.)));
-        music.advance(1.);
-        music.advance(1.5);
+        music.advance(0.);
+        music.advance(1.2);
         assert_eq!(
-            music.link.display().info[..24],
+            music.display().info[..24],
             rom.text(0, "  3:11", 'n', 'l')[..24]
         );
         assert!(!music.link.busy());
         update(paused(None));
         music.advance(0.);
-        music.advance(2.);
-        assert_eq!(music.link.display().info[..24], [0; 24]);
-        assert_eq!(music.link.display().info[24..], length[..24]);
+        music.advance(1.2);
+        assert_eq!(music.display().info[..24], [0; 24]);
+        assert_eq!(music.display().info[24..], length[..24]);
         update(Track::default());
         music.advance(0.);
+        assert!(music.link.busy());
         // The gap starts while the clear command is still in flight.
         music.advance(3600.);
-        assert_eq!(*music.link.display(), crate::machine::Display::default());
+        assert_eq!(music.display(), Display::default());
         assert!(!music.link.busy());
     }
 }

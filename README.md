@@ -154,6 +154,8 @@ Try `--gsp 'IK KP MM.'` to queue three announcements. The [speech guide](docs/sp
 
 A second serial port (9,600 baud, 8N1) connects the optional speech unit. [mc6801-core](https://crates.io/crates/mc6801-core) runs its Hitachi firmware. The app decodes the 8 kHz µ-law output. The `say` and `--export-audio` shortcuts extract clips directly from the five speech EPROMs.
 
+In **Now playing**, long titles and artist names scroll in overlapping steps. While the timer runs, each line stays on its opening words for 30 seconds between passes. Text and time share the same 600-baud link. Sending `0:05` and `4:00` together in the ROM’s narrow, centred digits takes about 1.13 seconds, so the timer can still skip seconds, especially when text moves.
+
 The Assembly 2013 demo runs sooda's Teensy++ 2.0 firmware on [avr8rs](https://crates.io/crates/avr8rs) with SPI LCD output and PWM audio.
 
 Hardware details, ROM dumps, and startup traces come from Konsta "sooda" Hölttä's [metro_station_display](https://github.com/sooda/metro_station_display) repository and write-ups ([LCD & fonts](http://sooda.dy.fi/2013/4/6/metronayton-fontit-ja-lcd-vayla/), [electrode mapping](http://sooda.dy.fi/2013/8/19/metro-station-display-reverse-engineering/), [startup capture](http://sooda.dy.fi/2013/3/3/lisaa-metronayttojen-ohjauksesta/), [speech unit](http://sooda.dy.fi/2013/7/22/metrolaituripuhekone-puhuu/)).
