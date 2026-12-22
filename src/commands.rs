@@ -32,7 +32,7 @@ pub const HELP: &str = r#"Laiturinäyttö • Helsinki metro
   laiturinaytto --export-audio DIRECTORY
 
 Click the face or press F1 for controls. Drag to move. Esc hides the controls.
-Space pauses departures, N advances, A announces, B blanks, F11 toggles fullscreen.
+Space pauses departures, smooth scroll, or a demo. N advances, A announces, B blanks, F11 toggles fullscreen.
 
 --stdin accepts one command per line
   live [STOP], live-two [STOP]     HSL bilingual or next two departures
@@ -71,6 +71,7 @@ pub enum Command {
     Demo(Option<std::path::PathBuf>),
     Show(u8, Option<(u8, u8)>, Option<u8>),
     Text(Custom),
+    Scroll(Custom),
     Packet(Packet),
     Marquee(Vec<Packet>),
     Rear(bool),
@@ -186,11 +187,15 @@ pub fn parse(input: &str) -> Result<Command, String> {
             if top.chars().count() > limit || bottom.chars().count() > limit {
                 return Err(format!("Maximum {limit} characters per row for {verb}"));
             }
-            Command::Text(Custom {
+            let text = Custom {
                 lines: [top.into(), bottom.into()],
-                scroll: verb == "scroll",
                 ..Default::default()
-            })
+            };
+            if verb == "scroll" {
+                Command::Scroll(text)
+            } else {
+                Command::Text(text)
+            }
         }
         "modem-scroll" | "modem-scroll-fine" => {
             let fine = verb == "modem-scroll-fine";

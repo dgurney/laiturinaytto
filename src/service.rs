@@ -37,7 +37,6 @@ pub struct Custom {
     pub lines: [String; 2],
     pub font: char,
     pub alignment: char,
-    pub scroll: bool,
 }
 
 impl Default for Custom {
@@ -46,7 +45,6 @@ impl Default for Custom {
             lines: ["Daitaku Helios".into(), "WEIII!!".into()],
             font: '0',
             alignment: 'm',
-            scroll: false,
         }
     }
 }
@@ -54,6 +52,7 @@ impl Default for Custom {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub enum Content {
     Stored(usize),
+    // Older versions saved text and smooth scrolls as departures.
     Custom(Custom),
 }
 
@@ -114,6 +113,8 @@ impl Service {
 pub struct Schedule {
     pub list: Vec<Service>,
     pub current: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub saved_text: Vec<Custom>,
     pub paused: bool,
     pub speed: f64,
     pub announce: bool,
@@ -125,6 +126,7 @@ impl Default for Schedule {
         Self {
             list: vec![Service::default()],
             current: 0,
+            saved_text: Vec::new(),
             paused: false,
             speed: 1.,
             announce: false,
@@ -134,6 +136,26 @@ impl Default for Schedule {
 }
 
 impl Schedule {
+    fn separate_text(&mut self) {
+        let before = self.list[..self.current]
+            .iter()
+            .filter(|s| matches!(s.content, Content::Stored(_)))
+            .count();
+        self.list.retain(|entry| match &entry.content {
+            Content::Stored(_) => true,
+            Content::Custom(text) => {
+                if !self.saved_text.contains(text) {
+                    self.saved_text.push(text.clone());
+                }
+                false
+            }
+        });
+        if self.list.is_empty() {
+            self.list.push(Service::default());
+        }
+        self.current = before % self.list.len();
+    }
+
     pub fn active(&self) -> &Service {
         &self.list[self.current]
     }
@@ -150,6 +172,9 @@ impl Schedule {
 pub enum Mode {
     #[default]
     Service,
+    SmoothScroll {
+        paused: bool,
+    },
     Artwork,
     Direct,
     WaitingForModem,
@@ -213,6 +238,7 @@ impl Platform {
         {
             schedule = Schedule::default();
         }
+        schedule.separate_text();
         let mut platform = Self {
             bank,
             remaining: schedule.active().duration(),
@@ -239,7 +265,6 @@ impl Platform {
         self.mode = Mode::Service;
         self.remaining = self.schedule.active().duration();
         self.announced = false;
-        self.motion = 0.;
         self.prepare_lines();
         // Editing or selecting a preset explicitly skips startup and playback delay.
         self.machine = Machine::boot();
@@ -268,47 +293,43 @@ impl Platform {
         Packet::departure(number, self.minutes(), service.train, self.flashing())
     }
 
-    // Only the editor's extra text modes need off-screen rendering.
     fn prepare_lines(&mut self) {
-        let service = self.schedule.active();
         self.custom_lines = None;
-        self.ticker = Default::default();
-        match &service.content {
-            Content::Stored(i) => {
-                let message = &self.bank[*i];
-                // Several revisions of 08 are present. E only finds the newest.
-                if message.number == 8 {
-                    let mut renderer = Machine::boot();
-                    self.custom_lines = Some(std::array::from_fn(|row| {
-                        renderer.text(row, &message.text[row], '0', 'l')
-                    }));
-                }
-            }
-            Content::Custom(message) => {
+        if let Content::Stored(i) = self.schedule.active().content {
+            let message = &self.bank[i];
+            // Several revisions of 08 are present. E only finds the newest.
+            if message.number == 8 {
                 let mut renderer = Machine::boot();
-                let mut lines = [[0; 96]; 2];
-                for (row, line) in message.lines.iter().enumerate() {
-                    if message.scroll && !line.trim().is_empty() {
-                        let tape = &mut self.ticker[row];
-                        // The ROM lays out one line per command. Join short runs for the marquee.
-                        let chars = line.chars().collect::<Vec<_>>();
-                        for part in chars.chunks(14) {
-                            let text = part.iter().collect::<String>();
-                            let rendered = renderer.text(row, &text, message.font, 'l');
-                            let end = rendered.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1);
-                            tape.extend_from_slice(&rendered[..end]);
-                            tape.extend(std::iter::repeat_n(
-                                0,
-                                if text.ends_with(' ') { 4 } else { 1 },
-                            ));
-                        }
-                        tape.resize(tape.len().max(84) + 12, 0);
-                    } else {
-                        lines[row] = renderer.text(row, line, message.font, message.alignment);
-                    }
-                }
-                self.custom_lines = Some(lines);
+                self.custom_lines = Some(std::array::from_fn(|row| {
+                    renderer.text(row, &message.text[row], '0', 'l')
+                }));
             }
+        }
+    }
+
+    pub fn start_scroll(&mut self, text: &Custom) {
+        self.mode = Mode::SmoothScroll { paused: false };
+        self.motion = 0.;
+        let mut renderer = Machine::boot();
+        for (row, line) in text.lines.iter().enumerate() {
+            let tape = &mut self.ticker[row];
+            tape.clear();
+            if line.trim().is_empty() {
+                continue;
+            }
+            // The ROM lays out one line per command. Join short runs for the marquee.
+            let chars = line.chars().collect::<Vec<_>>();
+            for part in chars.chunks(14) {
+                let run = part.iter().collect::<String>();
+                let rendered = renderer.text(row, &run, text.font, 'l');
+                let end = rendered.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1);
+                tape.extend_from_slice(&rendered[..end]);
+                tape.extend(std::iter::repeat_n(
+                    0,
+                    if run.ends_with(' ') { 4 } else { 1 },
+                ));
+            }
+            tape.resize(tape.len().max(84) + 12, 0);
         }
     }
 
@@ -393,6 +414,12 @@ impl Platform {
     }
 
     pub fn advance(&mut self, mut dt: f64) -> Option<Recording> {
+        if let Mode::SmoothScroll { paused } = self.mode {
+            if !paused {
+                self.motion += dt;
+            }
+            return None;
+        }
         if let Mode::Diagnostics(t) = self.mode {
             self.mode = Mode::Diagnostics(t + dt);
             return None;
@@ -443,7 +470,6 @@ impl Platform {
         if self.mode != Mode::Service {
             return None;
         }
-        self.motion += dt;
         if self.schedule.paused {
             if self.flashing() {
                 self.run_sign(dt);
@@ -467,7 +493,6 @@ impl Platform {
             }
             self.remaining = self.schedule.active().duration();
             self.announced = false;
-            self.motion = 0.;
             self.prepare_lines();
         }
         self.remaining -= elapsed;
@@ -528,6 +553,10 @@ impl Platform {
                 if let Some(lines) = self.custom_lines {
                     result.lines = lines;
                 }
+                result
+            }
+            Mode::SmoothScroll { .. } => {
+                let mut result = Display::default();
                 for (line, tape) in result.lines.iter_mut().zip(&self.ticker) {
                     if !tape.is_empty() {
                         let offset = (self.motion * 12.) as usize;
@@ -563,10 +592,18 @@ impl Platform {
         }
     }
 
+    pub fn has_scroll(&self) -> bool {
+        matches!(self.mode, Mode::SmoothScroll { .. })
+    }
+
     pub fn moving(&self) -> bool {
-        self.mode == Mode::Service
-            && self.source.is_loop()
-            && self.ticker.iter().any(|t| !t.is_empty())
+        self.mode == Mode::SmoothScroll { paused: false }
+    }
+
+    pub fn toggle_scroll(&mut self) {
+        if let Mode::SmoothScroll { paused } = &mut self.mode {
+            *paused = !*paused;
+        }
     }
 }
 
@@ -630,7 +667,6 @@ mod tests {
             lines: ["Café".into(), "Helsinki".into()],
             font: 's',
             alignment: 'r',
-            ..Default::default()
         };
         p.modem_text(&text);
         assert!(p.mode == Mode::Direct && !p.rear);
@@ -865,14 +901,79 @@ mod tests {
     }
 
     #[test]
-    fn long_scroll_fills_both_rows() {
-        let mut p = Platform::new(Schedule::default());
-        p.schedule.edit().content = Content::Custom(Custom {
-            scroll: true,
-            lines: ["Tervetuloa ".repeat(5), "Välkommen ".repeat(5)],
+    fn older_text_entries_remain_available_outside_the_departure_loop() {
+        let text = Custom {
+            lines: ["Old notice".into(), "Second row".into()],
+            ..Default::default()
+        };
+        let old = Service {
+            content: Content::Custom(text.clone()),
+            ..Default::default()
+        };
+        let p = Platform::new(Schedule {
+            list: vec![
+                old.clone(),
+                ruoholahti_service(),
+                old.clone(),
+                Service::default(),
+            ],
+            current: 2,
+            ..Default::default()
+        });
+        assert!(p.schedule.list == [ruoholahti_service(), Service::default()]);
+        assert_eq!(p.schedule.current, 1);
+        assert!(p.schedule.saved_text == [text.clone()]);
+
+        let p = Platform::new(Schedule {
+            list: vec![old],
+            ..Default::default()
+        });
+        assert!(p.schedule.active() == &Service::default());
+        assert!(p.schedule.saved_text == [text]);
+    }
+
+    #[test]
+    fn smooth_scroll_can_stop_and_resume_without_advancing_service() {
+        let mut p = Platform::new(Schedule {
+            list: vec![ruoholahti_service(), Service::default()],
             ..Default::default()
         });
         p.restart();
+        let service = p.frame();
+        p.start_scroll(&Custom {
+            lines: ["Tervetuloa ".repeat(5), "Välkommen ".repeat(5)],
+            ..Default::default()
+        });
+        p.advance(1.25);
+        let frozen = p.frame().lines;
+        p.toggle_scroll();
+        assert!(p.has_scroll() && !p.moving());
+        p.advance(3.);
+        assert_eq!(p.frame().lines, frozen);
+        assert_eq!(p.remaining, 150.);
+        p.advance(p.remaining + 1.);
+        assert_eq!(p.frame().lines, frozen);
+        p.toggle_scroll();
+        assert!(p.moving());
+        assert_eq!(p.frame().lines, frozen);
+        p.advance(1.);
+        for (start, end) in frozen.iter().zip(p.frame().lines) {
+            assert_ne!(start, &end);
+            assert_eq!(start[12..], end[..84]);
+        }
+        p.mode = Mode::Service;
+        assert_eq!(p.schedule.current, 0);
+        assert_eq!(p.remaining, 150.);
+        assert_eq!(p.frame(), service);
+    }
+
+    #[test]
+    fn long_scroll_fills_both_rows() {
+        let mut p = Platform::new(Schedule::default());
+        p.start_scroll(&Custom {
+            lines: ["Tervetuloa ".repeat(5), "Välkommen ".repeat(5)],
+            ..Default::default()
+        });
         let first = p.frame();
         p.advance(1.);
         for (start, end) in first.lines.iter().zip(p.frame().lines.iter()) {

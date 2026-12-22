@@ -401,8 +401,19 @@ impl App {
         }
     }
 
+    fn active_text_mode(&self) -> Option<&'static str> {
+        if self.platform.has_scroll() {
+            Some("Smooth scroll")
+        } else if self.platform.showing_custom_text() {
+            Some("Custom text")
+        } else {
+            None
+        }
+    }
+
     fn source_controls(&mut self, ui: &mut Ui) {
-        let manual = self.platform.source.is_loop();
+        let custom = self.active_text_mode().is_some();
+        let manual = !custom && self.platform.source.is_loop();
         let live = self.platform.source.is_hsl();
         section(ui, "Source", |ui| {
             if ui.selectable_label(manual, "Loop").clicked() && !manual {
@@ -414,32 +425,41 @@ impl App {
                 "HSL metro"
             };
             if ui
-                .selectable_label(live, hsl_label)
+                .selectable_label(!custom && live, hsl_label)
                 .on_hover_text("Downloads HSL’s timetable on first use (about 80–90 MB).")
                 .clicked()
-                && !live
             {
-                self.show_hsl(self.hsl_platform, LiveLayout::Bilingual);
+                if !live {
+                    self.show_hsl(self.hsl_platform, LiveLayout::Bilingual);
+                } else if custom {
+                    self.show_service();
+                }
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 let music = matches!(self.platform.source, Source::NowPlaying(_));
                 if ui
-                    .selectable_label(music, "Now playing")
+                    .selectable_label(!custom && music, "Now playing")
                     .on_hover_text(
                         "Show the title, artist, and playback times from a media player.",
                     )
                     .clicked()
-                    && !music
                 {
-                    self.execute(ui.ctx(), Command::NowPlaying(self.music_player.clone()));
+                    if !music {
+                        self.execute(ui.ctx(), Command::NowPlaying(self.music_player.clone()));
+                    } else if custom {
+                        self.show_service();
+                    }
                 }
             }
-            if self.platform.source.is_hsl() {
+            if self.platform.source.is_hsl() && self.active_text_mode().is_none() {
                 ui.separator();
                 ui.hyperlink_to("© HSL · CC BY 4.0", "https://www.hsl.fi/en/opendata");
             }
         });
+        if self.active_text_mode().is_some() {
+            return;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Source::NowPlaying(music) = &mut self.platform.source {
             section(ui, "Player", |ui| {
@@ -533,7 +553,9 @@ impl App {
 
     fn departures(&mut self, ui: &mut Ui) {
         self.source_controls(ui);
-        if !self.platform.source.is_loop() {
+        let text_mode = self.active_text_mode();
+        let custom = text_mode.is_some();
+        if !custom && !self.platform.source.is_loop() {
             return;
         }
         let p = &mut self.platform;
@@ -541,14 +563,16 @@ impl App {
         let previous = s.active().clone();
         let mut restart = false;
         let mut announce = None;
-        section(ui, "Departure", |ui| {
+        section(ui, if custom { "On display" } else { "Departure" }, |ui| {
             let title = |i: usize| {
                 let msg = &p.bank[i];
                 format!("{:02}   {}", msg.number, msg.text[0].trim())
             };
-            let current = match &s.active().content {
-                Content::Stored(i) => title(*i),
-                Content::Custom(_) => "Custom text".into(),
+            let selected = (!custom).then_some(&previous.content);
+            let current = match (text_mode, &previous.content) {
+                (Some(name), _) => name.into(),
+                (_, Content::Stored(i)) => title(*i),
+                (_, Content::Custom(_)) => "Custom text".into(),
             };
             ComboBox::from_id_salt("message")
                 .width(216.)
@@ -558,7 +582,7 @@ impl App {
                 .show_ui(ui, |ui| {
                     for (i, msg) in p.bank.iter().enumerate() {
                         if ui
-                            .selectable_label(s.active().content == Content::Stored(i), title(i))
+                            .selectable_label(selected == Some(&Content::Stored(i)), title(i))
                             .on_hover_text(msg.text[1].trim())
                             .clicked()
                         {
@@ -569,6 +593,9 @@ impl App {
                         }
                     }
                 });
+            if custom {
+                return;
+            }
             if ui.available_size_before_wrap().x < 165. {
                 ui.end_row();
             }
@@ -593,6 +620,12 @@ impl App {
             ui.checkbox(&mut service.blink, "Blink")
                 .on_hover_text("Flash the train symbol during the last minute");
         });
+        if custom {
+            if restart {
+                p.restart();
+            }
+            return;
+        }
         section(ui, "Playback", |ui| {
             let seconds = p.remaining.ceil() as u32;
             ui.label(
@@ -680,6 +713,7 @@ impl App {
                         .char_limit(512)
                         .margin(5),
                 );
+                let saved = &self.platform.schedule.saved_text;
                 let size = [button_width, 26.];
                 if i == 0 {
                     if ui
@@ -691,20 +725,41 @@ impl App {
                     }
                     return;
                 }
-                if ui
-                    .add_sized(size, Button::new(button))
-                    .on_hover_text("Copy both rows from the current departure")
-                    .clicked()
+                let mut copy_departure = false;
+                if saved.is_empty() {
+                    copy_departure = ui
+                        .add_sized(size, Button::new(button))
+                        .on_hover_text("Copy both rows from the current departure")
+                        .clicked();
+                } else {
+                    ComboBox::from_id_salt("copy_text")
+                        .width(button_width)
+                        .selected_text("Copy from")
+                        .show_ui(ui, |ui| {
+                            ui.set_min_width(240.);
+                            copy_departure =
+                                ui.selectable_label(false, "Current departure").clicked();
+                            for text in saved {
+                                let title = text.lines.join(" / ");
+                                if ui
+                                    .add(Button::selectable(false, &title).truncate())
+                                    .on_hover_text(title)
+                                    .clicked()
+                                {
+                                    self.draft = text.clone();
+                                }
+                            }
+                        });
+                }
+                if copy_departure
+                    && let Content::Stored(i) = self.platform.schedule.active().content
                 {
-                    self.draft = match &self.platform.schedule.active().content {
-                        Content::Stored(i) => Custom {
-                            lines: self.platform.bank[*i]
-                                .text
-                                .clone()
-                                .map(|t| t.trim().to_owned()),
-                            ..Default::default()
-                        },
-                        Content::Custom(text) => text.clone(),
+                    self.draft = Custom {
+                        lines: self.platform.bank[i]
+                            .text
+                            .clone()
+                            .map(|t| t.trim().to_owned()),
+                        ..Default::default()
                     };
                 }
             });
@@ -715,17 +770,31 @@ impl App {
         self.text_rows(ui);
         section(ui, "Modified sign", |ui| {
             choice(ui, "font", &mut self.draft.font, &FONTS, 116.);
+            let active = self.platform.has_scroll();
             if ui
-                .add(primary("Start scrolling"))
+                .add(primary(if active { "Restart" } else { "Start scrolling" }))
                 .on_hover_text(
                     "Scroll these rows from the beginning, bypassing the original controller.",
                 )
                 .clicked()
             {
-                self.draft.scroll = true;
-                self.platform.schedule.edit().content = Content::Custom(self.draft.clone());
-                self.platform.restart();
+                self.platform.start_scroll(&self.draft);
                 self.controls = false;
+            }
+            if active {
+                let moving = self.platform.moving();
+                if ui
+                    .button(if moving { "Stop" } else { "Resume" })
+                    .on_hover_text(if moving {
+                        "Freeze both rows here"
+                    } else {
+                        "Continue from this position"
+                    })
+                    .clicked()
+                {
+                    self.platform.toggle_scroll();
+                    self.controls = false;
+                }
             }
             label(ui, "12 columns/s");
         });
@@ -1132,5 +1201,46 @@ impl App {
                 ui.ctx().send_viewport_cmd(ViewportCommand::Close);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn departures_distinguishes_both_text_modes_from_service() {
+        let ctx = egui::Context::default();
+        let labels = |app: &mut App| {
+            let output = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.departures(ui));
+            });
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<std::collections::HashSet<_>>()
+        };
+        let mut app = App::new(Default::default(), false);
+        app.platform.restart();
+        let service = labels(&mut app);
+        assert!(service.contains("Departure"));
+        app.platform.start_scroll(&app.draft);
+        let scroll = labels(&mut app);
+        assert!(scroll.contains("Smooth scroll"));
+        assert!(!scroll.contains("Playback"));
+
+        app.platform.modem_text(&app.draft);
+        let shown = labels(&mut app);
+        assert!(shown.contains("Custom text"));
+        assert!(!shown.contains("Smooth scroll"));
+        assert!(!shown.contains("Playback"));
+
+        app.show_service();
+        assert_eq!(labels(&mut app), service);
+        assert!(!app.platform.has_scroll());
     }
 }

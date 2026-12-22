@@ -287,6 +287,34 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn text_modes_preserve_the_live_station_and_layout() {
+        use crate::service::{Custom, Mode, Platform, Schedule, Source};
+
+        let mut station = Station::new();
+        station.set_layout(Layout::TwoDepartures);
+        station.update(0., 0, &[train("Vuosaari", 210)]);
+        station.update(5., 5, &[train("Vuosaari", 210)]);
+        let display = station.display();
+        assert_ne!(display, Display::default());
+        let mut p = Platform::new(Schedule::default());
+        p.source = Source::Hsl(Box::new(Live {
+            feed: Feed::default(),
+            station,
+            last_poll: 0,
+        }));
+        p.start_scroll(&Custom::default());
+        p.advance(3.);
+        p.modem_text(&Custom::default());
+        p.advance(5.);
+        p.mode = Mode::Service;
+        assert!(
+            matches!(&p.source, Source::Hsl(live) if live.station.layout() == Layout::TwoDepartures)
+        );
+        assert_eq!(p.frame(), display);
+    }
+
     #[test]
     fn eastbound_termini_use_the_bilingual_rom_records() {
         let mut station = Station::new();

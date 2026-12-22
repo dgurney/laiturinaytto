@@ -28,7 +28,6 @@ use web_time::{Duration, Instant};
 use {
     commands::Command,
     eframe::egui::{ViewportCommand, vec2},
-    service::Content,
     speech::PHRASES,
     std::{
         path::{Path, PathBuf},
@@ -300,18 +299,10 @@ impl App {
                 );
             }
             Command::Show(n, time, train) => self.platform.select(n, time, train),
-            Command::Text(text) if text.scroll => {
+            Command::Scroll(text) => {
                 self.tab = Tab::SmoothScroll;
-                self.draft = text.clone();
-                let schedule = &mut self.platform.schedule;
-                schedule.list = vec![service::Service {
-                    content: Content::Custom(text),
-                    show_time: false,
-                    train: 0,
-                    ..Default::default()
-                }];
-                schedule.current = 0;
-                self.platform.restart();
+                self.platform.start_scroll(&text);
+                self.draft = text;
             }
             Command::Text(text) => {
                 self.tab = Tab::Text;
@@ -322,7 +313,9 @@ impl App {
             Command::Stop => self.audio = None,
             Command::Clock(clock) => self.clock = clock,
             Command::Pause(p) => {
-                if self.platform.source.is_loop() {
+                if let Mode::SmoothScroll { paused } = &mut self.platform.mode {
+                    *paused = p;
+                } else if self.platform.source.is_loop() {
                     self.platform.schedule.paused = p;
                     self.platform.mode = Mode::Service;
                 }
@@ -441,6 +434,12 @@ impl App {
             } else {
                 Mode::Blank
             };
+        }
+        if self.platform.has_scroll() {
+            if pressed(Key::Space) {
+                self.platform.toggle_scroll();
+            }
+            return;
         }
         if self.platform.showing_custom_text() || !self.platform.source.is_loop() {
             return;
@@ -750,6 +749,30 @@ fn main() {}
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_between_text_commands_preserves_the_original_service() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(Settings::default(), false);
+        app.execute(&ctx, commands::parse("show 12 3:15 6").unwrap());
+        let service = app.platform.frame();
+        let schedule = app.platform.schedule.list.clone();
+        app.execute(&ctx, commands::parse("scroll Helsinki|Kamppi").unwrap());
+        assert!(app.tab == Tab::SmoothScroll && app.platform.moving());
+        assert_eq!(app.platform.frame().info, [0; 48]);
+        app.platform.advance(4.);
+        app.execute(&ctx, commands::parse("text Upper|Lower").unwrap());
+        assert!(app.tab == Tab::Text && app.platform.mode == Mode::Direct);
+        assert_eq!(app.draft.lines, ["Upper", "Lower"]);
+        assert_eq!(app.platform.frame(), machine::Display::default());
+        app.platform.advance(4.);
+        assert!(app.platform.frame().lines.iter().all(|row| *row != [0; 96]));
+        app.show_service();
+        assert!(!app.platform.has_scroll());
+        assert!(app.platform.schedule.list == schedule);
+        assert_eq!(app.platform.remaining, 195.);
+        assert_eq!(app.platform.frame(), service);
+    }
 
     #[test]
     fn full_reset_reboots_with_defaults_and_clears_temporary_records() {

@@ -920,12 +920,19 @@ mod tests {
     }
 
     #[test]
-    fn waiting_for_the_modem_keeps_now_playing_available() {
-        use crate::service::{Mode, Platform, Schedule, Source};
+    fn text_modes_and_waiting_for_the_modem_keep_now_playing_available() {
+        use crate::service::{Custom, Mode, Platform, Schedule, Source};
 
         let music = Music::with_feed(feed(None));
         let mut platform = Platform::new(Schedule::default());
         platform.source = Source::NowPlaying(Box::new(music));
+        platform.start_scroll(&Custom::default());
+        platform.advance(2.);
+        platform.modem_text(&Custom::default());
+        platform.advance(5.);
+        platform.mode = Mode::Service;
+        assert!(matches!(platform.source, Source::NowPlaying(_)));
+        assert_eq!(platform.frame(), crate::machine::Display::default());
         platform.wait_for_modem();
         platform.advance(185.);
         assert_eq!(platform.frame(), Machine::boot().departure(1, 0, 0));

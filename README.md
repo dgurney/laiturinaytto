@@ -61,7 +61,7 @@ Click the sign or press `F1` for controls. Press `Esc` to hide them. Click the c
 
 | Key | Action |
 | --- | --- |
-| `Space` | Pause/resume countdown or demo |
+| `Space` | Pause/resume the departure loop, smooth scroll, or demo |
 | `N` | Next departure |
 | `A` | Play current announcement |
 | `B` | Blank/restore LCDs |
@@ -73,13 +73,15 @@ Click the sign or press `F1` for controls. Press `Esc` to hide them. Click the c
 
 Press `F1` to choose a mode or pass a flag at launch. Command-line sessions use defaults and preserve your saved settings.
 
-- **Departure loop** (default) cycles through your chosen stations and service messages. You can also scroll text, play announcements, and edit pixels. Drop a PNG onto the sign to convert it to 120 × 16.
+- **Departure loop** (default) cycles through your chosen stations and service messages. You can also play announcements, draw directly on the display, or drop a PNG onto the sign to convert it to 120 × 16.
 - **[Original controller](#original-controller)** accepts station commands (`--packet`, `--modem-scroll`, or `--modem-image`) and runs the built-in self-test (`--diagnostics`).
 - **Custom text** uses the original controller and its 600-baud modem for still text (`--text`), stepped scrolling, and a two-minute countdown.
-- **Smooth scroll** (`--scroll`) simulates a modified sign that moves both rows at 12 columns per second. It shares your draft with **Custom text**.
+- **Smooth scroll** (`--scroll`) simulates a modified sign that moves both rows at 12 columns per second. It shares your draft with **Custom text**. **Stop** freezes the text, **Resume** continues from that position, and **Restart** applies your draft from the beginning.
 - **Live HSL departures** default to Kontula platform 2. Under **Departures → HSL metro**, choose a station and a departure platform. The track decal follows your selection. Choose a bilingual display (`--live`) or two departures in Finnish (`--live-two`). HSL's GTFS and GTFS-RT feeds need no API key. The app downloads about 88 MB on first use and caches the whole metro timetable daily.
 - **Now playing** (`--now-playing`, macOS and Linux) shows the title and artist, with elapsed time and duration on the minutes panel when available. Under **Departures → Now playing → Player**, **Automatic** prefers a playing app over a paused one and keeps the current app on a tie. Choose a specific player to follow it even when paused. If it disconnects, the sign stays blank until the same player returns.
 - **Assembly 2013 demo** (`--demo FILE`) plays sooda's *[next train takes no passengers](https://www.pouet.net/prod.php?which=61659)*. Drop the release ZIP onto the sign or [load the ZIP, `demo.hex`, or converted binary](roms/README.md#assembly-2013-demo).
+
+Both text modes leave the departure loop untouched. **Return to service** resumes the selected loop, HSL feed, or media player, even after switching between text modes. Text saved in older loops is available under **Copy from**. If the old loop contained only text, the app uses the default service message.
 
 ## CLI and scripting
 
