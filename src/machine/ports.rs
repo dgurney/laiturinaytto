@@ -105,6 +105,21 @@ pub(super) struct Modem {
 }
 
 impl Modem {
+    #[cfg(test)]
+    pub fn diagnostic(&self) -> String {
+        format!(
+            "transfer={} rx={} response={:02x?} deadline={:?}",
+            match &self.transfer {
+                Transfer::Idle => "idle".into(),
+                Transfer::Enquiry(_) => "enquiry".into(),
+                Transfer::Writing(b) => format!("writing {}", b.len()),
+            },
+            self.uart.rx.len(),
+            self.response,
+            self.ack_deadline
+        )
+    }
+
     pub fn start(&mut self, packet: Packet, now: u64) {
         let address = match packet {
             Packet::Write(_) => *b"01",
@@ -137,6 +152,11 @@ impl Modem {
             Transfer::Idle => return true,
             // A redraw can drain the ENQ via IN 10 at 413Dh.
             Transfer::Enquiry(packet) => packet,
+            // Oversized writes cannot succeed at any timer phase.
+            Transfer::Writing(body) if body.len() > 126 => {
+                self.ack_deadline = None;
+                return true;
+            }
             // The ROM timed out before ACK 1.
             Transfer::Writing(body) => Packet::Write(body),
         };
@@ -153,6 +173,11 @@ impl Modem {
             // After two terminal counts the ROM abandons a long frame and
             // waits for a new STX. Cancel with EOT before retrying.
             self.ack_deadline = None;
+            // An oversized frame cannot fit the ROM's 128-byte STX/ETX buffer.
+            // Deliver its remaining bytes, then cancel without retrying forever.
+            if matches!(&self.transfer, Transfer::Writing(body) if body.len() > 126) {
+                self.end_write();
+            }
             self.uart.receive(now, [EOT]);
         }
         self.uart.status(now)
@@ -218,6 +243,8 @@ pub(super) struct SpeechPort {
     unit: Option<Gsp>,
     playing_until: u64,
     recording: Option<Recording>,
+    #[cfg(test)]
+    pub faults: usize,
 }
 
 impl SpeechPort {
@@ -252,7 +279,12 @@ impl SpeechPort {
         if end < self.playing_until {
             return None;
         }
-        let mut output = unit.send(&[byte]).ok()?;
+        let result = unit.send(&[byte]);
+        #[cfg(test)]
+        if result.is_err() {
+            self.faults += 1;
+        }
+        let mut output = result.ok()?;
         self.uart.receive(end, std::mem::take(&mut output.serial));
         let recording = output.recording()?;
         self.playing_until = end + recording.pcm.len() as u64 * CPU_HZ / u64::from(RATE);
@@ -263,6 +295,18 @@ impl SpeechPort {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_oversized_write_is_not_retried_after_return_to_address_polling() {
+        let mut modem = Modem {
+            transfer: Transfer::Writing(vec![b'X'; 139]),
+            ack_deadline: Some(100),
+            ..Default::default()
+        };
+        assert!(modem.finished(50));
+        assert!(modem.uart.rx.is_empty());
+        assert!(modem.ack_deadline.is_none());
+    }
 
     #[test]
     fn modem_turnaround_waits_for_the_last_ack_stop_bit() {

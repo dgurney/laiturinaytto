@@ -472,3 +472,39 @@ fn six_ticks_can_abandon_an_acknowledged_t() {
     write(&mut sign, "12000blTA12");
     assert_ne!(sign.display().lines[0], [0; 96]);
 }
+
+#[test]
+fn oversized_station_frames_cancel_instead_of_retrying_forever() {
+    for length in [127, 164, 230, 512] {
+        let mut sign = Machine::with_speech();
+        sign.transmit(Packet::Write(vec![b')'; length]));
+        sign.advance_pending(20.);
+        assert!(!sign.busy(), "length {length}");
+        check_next_transfer(&mut sign);
+    }
+}
+
+#[test]
+fn lcd_shift_registers_are_bounded_and_survive_short_transfers() {
+    let mut lcd = Lcd::default();
+    for _ in 0..3000 {
+        lcd.data(1, 0);
+        lcd.clock(3);
+        lcd.clock(0);
+    }
+    assert_eq!(lcd.upper.len(), 1280);
+    assert_eq!(lcd.lower.len(), 1280);
+    lcd.data(2, 0);
+    assert_eq!(lcd.front.lines[0], [0x7fffff; 96]);
+    lcd.data(0, 0);
+    lcd.clock(3);
+    lcd.clock(0);
+    lcd.data(2, 0);
+    assert_eq!(lcd.upper.len(), 1280);
+    assert_eq!(lcd.lower.len(), 1280);
+    assert_eq!(lcd.upper.back(), Some(&0));
+    assert_eq!(lcd.upper.front(), Some(&1));
+    let frame = lcd.front.clone();
+    lcd.data(2, 0);
+    assert_eq!(lcd.front, frame);
+}

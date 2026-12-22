@@ -46,8 +46,9 @@ impl Default for Display {
 struct Lcd {
     data: u8,
     control: u8,
-    upper: Vec<u8>,
-    lower: Vec<u8>,
+    upper: VecDeque<u8>,
+    lower: VecDeque<u8>,
+    shifted: bool,
     front: Display,
     rear: Display,
     startup: Vec<(u64, Line)>,
@@ -65,10 +66,18 @@ impl Lcd {
         let edges = value & !self.control;
         self.control = value;
         if edges & 1 != 0 {
-            self.upper.push(self.data & 1);
+            if self.upper.len() == 1280 {
+                self.upper.pop_front();
+            }
+            self.upper.push_back(self.data & 1);
+            self.shifted = true;
         }
         if edges & 2 != 0 {
-            self.lower.push(self.data & 1);
+            if self.lower.len() == 1280 {
+                self.lower.pop_front();
+            }
+            self.lower.push_back(self.data & 1);
+            self.shifted = true;
         }
     }
 
@@ -78,16 +87,24 @@ impl Lcd {
         if row == 0 {
             return;
         }
+        // The physical shift chains retain their bits between latches.
+        while self.upper.len() < 1280 {
+            self.upper.push_front(0);
+        }
+        while self.lower.len() < 1280 {
+            self.lower.push_front(0);
+        }
+        let upper = self.upper.make_contiguous();
+        let lower = self.lower.make_contiguous();
         if self.control & 4 == 0 {
-            self.front.latch(row, &self.upper, &self.lower);
+            self.front.latch(row, upper, lower);
             if self.booting && row == 1 {
                 self.startup.push((now, self.front.lines[0]));
             }
         } else {
-            self.rear.latch(row, &self.upper, &self.lower);
+            self.rear.latch(row, upper, lower);
         }
-        self.upper.clear();
-        self.lower.clear();
+        self.shifted = false;
     }
 }
 
@@ -204,11 +221,7 @@ impl Bus for Board {
             }
             0x43 => {
                 #[cfg(test)]
-                if self.lcd.booting
-                    && value & !self.lcd.control & 3 != 0
-                    && self.lcd.upper.is_empty()
-                    && self.lcd.lower.is_empty()
-                {
+                if self.lcd.booting && value & !self.lcd.control & 3 != 0 && !self.lcd.shifted {
                     self.lcd.transfers.push(self.cycles);
                 }
                 self.lcd.clock(value);
