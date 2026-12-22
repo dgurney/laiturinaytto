@@ -7,9 +7,8 @@ mod fuzz_tests;
 mod ports;
 pub mod probe;
 
-use crate::speech::Recording;
+use crate::speech::{Phrase, Recording};
 use ports::{Modem, SpeechPort, Timer};
-use probe::Serial;
 use std::{collections::VecDeque, sync::OnceLock};
 use x80_core::{
     Bus, Control, MemoryAccess,
@@ -17,6 +16,8 @@ use x80_core::{
 };
 
 const CPU_HZ: u64 = 3_072_000;
+/// Group bytes less than 50 ms apart into a single line.
+pub const SERIAL_GAP: u64 = CPU_HZ / 20;
 const TIMER_HZ: u64 = 150;
 /// Two sets of 22 periods at the ROM's normal reload value.
 pub const MINUTE_SECONDS: f64 = 44. * 205. / TIMER_HZ as f64;
@@ -144,17 +145,51 @@ fn bits(wire: &[u8]) -> u32 {
         .fold(0, |acc, &bit| acc * 2 + u32::from(bit))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Serial {
+    ToStation,
+    FromStation,
+    ToSpeech,
+    FromSpeech,
+}
+
+#[derive(Clone, Copy)]
+pub struct SerialByte {
+    pub cycles: u64,
+    pub direction: Serial,
+    pub byte: u8,
+}
+
 #[derive(Clone)]
 struct Board {
     memory: Box<[u8]>,
     cycles: u64,
     switches: u8,
     trace: Option<probe::Trace>,
+    serial: VecDeque<SerialByte>,
     lcd: Lcd,
     modem: Modem,
     timer: Timer,
     handling_timer: bool,
     speech: SpeechPort,
+}
+
+impl Board {
+    fn serial(&mut self, direction: Serial, byte: u8) {
+        if let Some(trace) = &mut self.trace {
+            trace.serial(self.cycles, direction, byte);
+            return;
+        }
+        // Bound pending traffic even across long simulated time steps.
+        if self.serial.len() == 8192 {
+            self.serial.pop_front();
+        }
+        self.serial.push_back(SerialByte {
+            cycles: self.cycles,
+            direction,
+            byte,
+        });
+    }
 }
 
 impl Bus for Board {
@@ -174,8 +209,8 @@ impl Bus for Board {
                 } else {
                     (Serial::FromSpeech, self.speech.read(self.cycles))
                 };
-                if let (Some(byte), Some(trace)) = (byte, &mut self.trace) {
-                    trace.serial(self.cycles, direction, byte);
+                if let Some(byte) = byte {
+                    self.serial(direction, byte);
                 }
                 byte.unwrap_or(0)
             }
@@ -195,14 +230,10 @@ impl Bus for Board {
         match port {
             0x10 => {
                 self.modem.write(value, self.cycles);
-                if let Some(trace) = &mut self.trace {
-                    trace.serial(self.cycles, Serial::ToStation, value);
-                }
+                self.serial(Serial::ToStation, value);
             }
             0x20 => {
-                if let Some(trace) = &mut self.trace {
-                    trace.serial(self.cycles, Serial::ToSpeech, value);
-                }
+                self.serial(Serial::ToSpeech, value);
                 if let Some(recording) = self.speech.write(value, self.cycles)
                     && let Some(trace) = &mut self.trace
                 {
@@ -252,7 +283,24 @@ impl Machine {
     }
 
     pub fn boot() -> Self {
-        Self::initial().clone()
+        let mut sign = Self::initial().clone();
+        sign.board.serial.clear();
+        sign
+    }
+
+    pub fn boot_serial(from: f64, to: f64) -> impl Iterator<Item = SerialByte> {
+        let start = (from * CPU_HZ as f64).round() as u64;
+        let end = (to * CPU_HZ as f64).round() as u64;
+        Self::initial()
+            .board
+            .serial
+            .iter()
+            .copied()
+            .filter(move |event| start < event.cycles && event.cycles <= end)
+    }
+
+    pub fn drain_serial(&mut self) -> impl Iterator<Item = SerialByte> {
+        self.board.serial.drain(..)
     }
 
     #[cfg(test)]
@@ -324,6 +372,7 @@ impl Machine {
             memory,
             cycles: 0,
             trace,
+            serial: VecDeque::new(),
             switches: 1, // Address 00, checksum enabled
             lcd: Lcd {
                 booting: true,
@@ -455,6 +504,15 @@ impl Machine {
     }
 
     pub fn advance(&mut self, dt: f64) -> Option<Recording> {
+        self.run_for(dt);
+        self.take_recording()
+    }
+
+    pub fn take_recording(&mut self) -> Option<Recording> {
+        self.board.speech.take_recording(self.board.cycles)
+    }
+
+    pub fn run_for(&mut self, dt: f64) {
         // Keep sub-cycle fractions and charge the next frame for any instruction overrun.
         self.target += dt * CPU_HZ as f64;
         let end = self.target.round() as u64;
@@ -479,7 +537,6 @@ impl Machine {
             }
             self.step();
         }
-        self.board.speech.take_recording(self.board.cycles)
     }
 
     pub fn display(&self) -> &Display {
@@ -759,9 +816,21 @@ impl Packet {
     }
 
     pub fn departure(number: u8, minutes: u8, train: u8, blink: bool) -> Self {
+        Self::departure_with_speech(number, minutes, train, blink, None)
+    }
+
+    pub fn departure_with_speech(
+        number: u8,
+        minutes: u8,
+        train: u8,
+        blink: bool,
+        phrase: Option<Phrase>,
+    ) -> Self {
         let symbol = u8::from(blink) * 10 + train;
+        let (code, suffix) = phrase.map_or(("00", "00"), |p| (p.code, "30"));
         Self::Write(
-            format!("0200400E{minutes:02}{symbol:02}{number:02}{number:02}0000").into_bytes(),
+            format!("0200400E{minutes:02}{symbol:02}{number:02}{number:02}{code}{suffix}")
+                .into_bytes(),
         )
     }
 

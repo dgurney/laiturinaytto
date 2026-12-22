@@ -1,7 +1,7 @@
 //! Run controller experiments in simulated time, without a display or sound device.
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use super::Packet;
-use super::{CPU_HZ, Display, Machine};
+use super::{CPU_HZ, Display, Machine, Serial};
 use crate::speech::Recording;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{
@@ -17,14 +17,6 @@ use std::sync::OnceLock;
 pub(super) fn send(sign: &mut Machine, packet: Packet) {
     sign.transmit(packet);
     sign.run_pending(u64::MAX);
-}
-
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Serial {
-    ToStation,
-    FromStation,
-    ToSpeech,
-    FromSpeech,
 }
 
 #[derive(Clone)]
@@ -100,7 +92,7 @@ impl Trace {
             },
         )) = self.events.last_mut()
             && *previous == direction
-            && gap < CPU_HZ / 20
+            && gap < super::SERIAL_GAP
         {
             bytes.push(byte);
         } else {

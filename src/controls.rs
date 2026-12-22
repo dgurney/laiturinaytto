@@ -75,6 +75,17 @@ pub fn style(ctx: &egui::Context) {
     });
 }
 
+pub fn clipboard_available() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window().unwrap().is_secure_context()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        true
+    }
+}
+
 fn label(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).color(MUTED));
 }
@@ -691,7 +702,7 @@ impl App {
             }
         });
         if let Some(phrase) = announce {
-            self.play(phrase);
+            self.announce(phrase);
         }
         if restart || previous != *self.platform.schedule.active() {
             if self.platform.schedule.active().duration() == 1. {
@@ -937,7 +948,7 @@ impl App {
                     .on_hover_text(format!("{}.", phrase.code))
                     .clicked()
                 {
-                    self.play(phrase);
+                    self.preview_phrase(phrase);
                 }
             }
         });
@@ -950,8 +961,7 @@ impl App {
                 ))
                 .clicked()
             {
-                let output = crate::speech::gsp::Gsp::default().send(b"@A+.A").unwrap();
-                self.play(output.recording().unwrap());
+                self.play_direct(b"@A+.A");
             }
             if ui
                 .button("ROM cycle")
@@ -987,12 +997,18 @@ impl App {
             }
         });
         if self.platform.source.is_loop() {
-            let s = &mut self.platform.schedule;
             section(ui, "Loop", |ui| {
-                ui.checkbox(&mut s.announce, "Auto announce");
-                ui.add(DragValue::new(&mut s.lead).range(1..=99).suffix(" s"));
-                label(ui, "before arrival");
-                if s.announce && s.active().phrase(&self.platform.bank).is_none() {
+                let s = &mut self.platform.schedule;
+                let available = s.active().phrase(&self.platform.bank).is_some();
+                if ui.checkbox(&mut s.announce, "Auto announce").changed() && available {
+                    self.platform.send_departure();
+                }
+                if available {
+                    label(
+                        ui,
+                        "Announce when the sign updates and repeat about every 30 seconds.",
+                    );
+                } else {
                     label(ui, "No recording for this message");
                 }
             });
@@ -1003,10 +1019,7 @@ impl App {
     }
 
     fn pixels(&mut self, ui: &mut Ui) {
-        #[cfg(target_arch = "wasm32")]
-        let clipboard = web_sys::window().unwrap().is_secure_context();
-        #[cfg(not(target_arch = "wasm32"))]
-        let clipboard = true;
+        let clipboard = clipboard_available();
         section(ui, "Direct", |ui| {
             if ui.add(primary("Draw"))
                 .on_hover_text("Draw directly on the LCDs. Left draws, right erases. Hold Shift for individual segments. Esc finishes drawing.")
@@ -1167,6 +1180,10 @@ impl App {
                 ui.checkbox(&mut self.platform.rear, "Rear face");
             }
             ui.separator();
+            if ui.button("Show serial output").clicked() {
+                self.monitor.open(ui.ctx());
+                self.controls = false;
+            }
             if ui.button("Reset…").clicked() {
                 self.confirm_reset = true;
             }

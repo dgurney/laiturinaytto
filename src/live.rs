@@ -172,6 +172,10 @@ impl Station {
         };
     }
 
+    pub fn drain_serial(&mut self) -> impl Iterator<Item = crate::machine::SerialByte> {
+        self.link.drain_serial()
+    }
+
     pub fn display(&self) -> Display {
         let mut frame = self.link.display().clone();
         if let Some(two) = &self.two {

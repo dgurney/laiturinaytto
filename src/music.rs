@@ -372,6 +372,10 @@ impl Music {
         }
     }
 
+    pub fn drain_serial(&mut self) -> impl Iterator<Item = crate::machine::SerialByte> {
+        self.link.drain_serial()
+    }
+
     pub fn display(&self) -> Display {
         self.link.display().clone()
     }

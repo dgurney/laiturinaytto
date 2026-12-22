@@ -118,7 +118,6 @@ pub struct Schedule {
     pub paused: bool,
     pub speed: f64,
     pub announce: bool,
-    pub lead: u8,
 }
 
 impl Default for Schedule {
@@ -130,7 +129,6 @@ impl Default for Schedule {
             paused: false,
             speed: 1.,
             announce: false,
-            lead: 25,
         }
     }
 }
@@ -213,6 +211,7 @@ pub struct Platform {
     pub source: Source,
     pub remaining: f64,
     pub mode: Mode,
+    pub serial: crate::serial::Log,
     machine: Machine,
     link: Option<Machine>,
     custom_text: Option<ModemText>,
@@ -220,7 +219,6 @@ pub struct Platform {
     pub art: Display,
     ticker: [Vec<u32>; 2],
     motion: f64,
-    announced: bool,
 }
 
 impl Platform {
@@ -243,6 +241,7 @@ impl Platform {
             remaining: schedule.active().duration(),
             schedule,
             source: Source::Loop,
+            serial: Default::default(),
             machine,
             link: None,
             custom_text: None,
@@ -251,9 +250,8 @@ impl Platform {
             mode: Mode::Boot(0.),
             ticker: Default::default(),
             motion: 0.,
-            announced: false,
         };
-        platform.machine.transmit(platform.departure());
+        platform.send_departure();
         platform
     }
 
@@ -261,8 +259,7 @@ impl Platform {
         self.source = Source::Loop;
         self.mode = Mode::Service;
         self.remaining = self.schedule.active().duration();
-        self.announced = false;
-        self.machine.set_departure(self.departure());
+        self.send_departure();
     }
 
     fn minutes(&self) -> u8 {
@@ -278,13 +275,44 @@ impl Platform {
         service.blink && service.show_time && self.remaining < 60.
     }
 
-    fn departure(&self) -> Packet {
+    fn auto_phrase(&self) -> Option<Phrase> {
+        if self.schedule.announce {
+            self.schedule.active().phrase(&self.bank)
+        } else {
+            None
+        }
+    }
+
+    fn blink_while_paused(&self) -> bool {
+        self.flashing() && self.auto_phrase().is_none()
+    }
+
+    pub fn send_departure(&mut self) {
+        self.machine
+            .set_departure(self.departure(self.auto_phrase()));
+    }
+
+    pub fn announce(&mut self, phrase: Phrase) {
+        self.machine.set_departure(self.departure(Some(phrase)));
+        if !self.schedule.announce {
+            // A second E with speech disabled disarms the ROM's half-minute repeats.
+            self.machine.transmit(self.departure(None));
+        }
+    }
+
+    fn departure(&self, phrase: Option<Phrase>) -> Packet {
         let service = self.schedule.active();
         let number = match service.content {
             Content::Stored(i) => self.bank[i].loop_key,
             Content::Custom(_) => 0,
         };
-        Packet::departure(number, self.minutes(), service.train, self.flashing())
+        Packet::departure_with_speech(
+            number,
+            self.minutes(),
+            service.train,
+            self.flashing(),
+            phrase,
+        )
     }
 
     pub fn start_scroll(&mut self, text: &Custom) {
@@ -405,6 +433,7 @@ impl Platform {
         }
         if let Mode::Boot(t) = self.mode {
             let time = t + dt;
+            self.serial.extend(Machine::boot_serial(t, time));
             if time < Machine::boot_duration() {
                 self.mode = Mode::Boot(time);
                 match &mut self.source {
@@ -421,6 +450,7 @@ impl Platform {
         if matches!(self.mode, Mode::Direct | Mode::WaitingForModem) {
             let link = self.link.as_mut().unwrap();
             let recording = link.advance(dt);
+            self.serial.extend(link.drain_serial());
             if let Some(ModemText::Still { retry }) = &mut self.custom_text
                 && !link.busy()
             {
@@ -437,11 +467,13 @@ impl Platform {
         match &mut self.source {
             Source::Hsl(live) => {
                 live.advance(dt);
+                self.serial.extend(live.station.drain_serial());
                 return None;
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Source::NowPlaying(music) => {
                 music.advance(dt);
+                self.serial.extend(music.drain_serial());
                 return None;
             }
             Source::Loop => {}
@@ -449,20 +481,27 @@ impl Platform {
         if self.mode != Mode::Service {
             return None;
         }
+        self.advance_loop(dt);
+        self.serial.extend(self.machine.drain_serial());
+        self.machine.take_recording()
+    }
+
+    fn advance_loop(&mut self, dt: f64) {
         if self.schedule.paused {
-            if self.flashing() {
+            if self.blink_while_paused() {
                 self.run_sign(dt);
             } else {
                 self.machine.advance_pending(dt);
             }
-            return None;
+            return;
         }
 
         let mut elapsed = dt * self.schedule.speed;
         let old_minutes = self.minutes();
+        let was_flashing = self.flashing();
         let changed = elapsed >= self.remaining;
         if changed {
-            self.machine.advance(self.remaining);
+            self.machine.run_for(self.remaining);
             let period: f64 = self.schedule.list.iter().map(Service::duration).sum();
             elapsed = (elapsed - self.remaining) % period;
             self.schedule.step(1);
@@ -471,39 +510,33 @@ impl Platform {
                 self.schedule.step(1);
             }
             self.remaining = self.schedule.active().duration();
-            self.announced = false;
         }
         self.remaining -= elapsed;
-        if changed || old_minutes != self.minutes() {
+        // Each spoken E restarts the handshake. Let the ROM decrement its own
+        // minutes until the station needs to change the train's blink flag.
+        let update = if self.auto_phrase().is_some() {
+            was_flashing != self.flashing()
+        } else {
+            old_minutes != self.minutes()
+        };
+        if changed || update {
             // Start the transmission at the simulated boundary, even across a slow frame.
             let since_change = if self.schedule.active().show_time {
                 elapsed.min(60. - self.remaining % 60.)
             } else {
                 elapsed
             };
-            self.machine.advance(elapsed - since_change);
-            self.machine.set_departure(self.departure());
+            self.machine.run_for(elapsed - since_change);
+            self.send_departure();
             elapsed = since_change;
         }
         self.run_sign(elapsed);
-        if self.schedule.announce
-            && !self.announced
-            && self.remaining <= f64::from(self.schedule.lead)
-        {
-            self.announced = true;
-            return self
-                .schedule
-                .active()
-                .phrase(&self.bank)
-                .map(Recording::from);
-        }
-        None
     }
 
     fn run_sign(&mut self, dt: f64) {
-        self.machine.advance(dt);
+        self.machine.run_for(dt);
         if !self.machine.busy() && self.machine.elapsed() >= 120. {
-            self.machine.transmit(self.departure());
+            self.machine.transmit(Packet::Write(b"0200400S".to_vec()));
         }
     }
 
@@ -556,7 +589,7 @@ impl Platform {
                     Source::NowPlaying(music) => return music.wake_after(),
                     Source::Loop => {}
                 }
-                if self.schedule.paused && !self.flashing() && !self.machine.busy() {
+                if self.schedule.paused && !self.blink_while_paused() && !self.machine.busy() {
                     f64::INFINITY
                 } else {
                     self.machine.wake_after() / self.schedule.speed
@@ -868,10 +901,9 @@ mod tests {
     }
 
     #[test]
-    fn countdown_blink_and_voice() {
+    fn countdown_and_blink_without_speech() {
         let mut p = Platform::new(Schedule {
             list: vec![ruoholahti_service()],
-            announce: true,
             ..Default::default()
         });
         p.advance(Machine::boot_duration() + 2.);
@@ -887,7 +919,7 @@ mod tests {
         assert_eq!(p.frame().info, [0; 48]);
         p.advance(1.4);
         assert_eq!(p.frame().info[24..], two.info[24..]);
-        assert_eq!(p.advance(30.).unwrap().code, "RL");
+        assert_eq!(p.advance(30.), None);
         assert_eq!(p.advance(1.), None);
         p.advance(26.);
         assert_eq!(p.frame(), two);

@@ -40,6 +40,16 @@ Look for `KP@7 RL@2`. That means Kamppi at level 7 followed by Ruoholahti at lev
 
 The firmware sets the level on separate output pins. The audio samples stay identical. The app uses its volume slider because the analogue attenuation curve is unknown.
 
+## Departure loop
+
+Enable **Audio → Auto announce** to include the recording code in each supported departure. The station sends an `E` command to the running sign over the modem. The sign draws the departure, contacts the speech unit, and handles repeats on its own timer. This replaces the old “seconds before arrival” setting.
+
+For spoken departures, the sign counts down the whole minutes in the command. The loop sends `S` to keep the sign awake. Changing the train to blinking in the last minute requires a new `E`, which starts another speech handshake. Turn off **Blink** to watch the original countdown uninterrupted.
+
+**Announce** and **A** resend the current departure with speech enabled. With **Auto announce** off, the station follows it with a silent departure to prevent repeats. Allow time for transmission and drawing. The speech unit can miss a request while busy.
+
+Open **F1 → Display → Show serial output** to watch the exchange. For Mellunmäki, look for `MM30` in the modem packet. The display then sends `@E+.`, waits for the `:` prompt, and sends `.MM.`. The individual **Audio** buttons and `say` let you preview a phrase directly over the speech unit’s serial link without changing the displayed departure.
+
 ## What the station can ask for
 
 This two-minute departure triggers five Mellunmäki announcements. Look for `audio MM` and the final status `02004OO`.
@@ -161,7 +171,7 @@ Count offsets from the start of the [five EPROM dumps](../roms/README.md) joined
 
 ### Why each recording plays twice in ROM cycle
 
-Each phrase starts with shared silence at `08100`. Its second descriptor points to the main clip. The audio chip (codec) receives 50 `FF` bytes, 2,398 more `FF` bytes, one `FE`, 50 `FF` bytes, the clip, and a final `FE`. That's **2,500 extra samples** per phrase. The station and direct serial paths play the complete stream. `say` and `--export-audio` extract only the main clips.
+Each phrase starts with shared silence at `08100`. Its second descriptor points to the main clip. The audio chip (codec) receives 50 `FF` bytes, 2,398 more `FF` bytes, one `FE`, 50 `FF` bytes, the clip, and a final `FE`. That's **2,500 extra samples** per phrase. Station commands and direct serial commands play the complete stream. `--export-audio` extracts only the main clips.
 
 The alphabetical directory plays each phrase once (245,212 samples). The standalone cycle starts at every descriptor. It plays the full phrase, then starts again at the main clip, skipping the shared silence. One cycle produces 475,730 samples, about 59.47 seconds at 8 kHz.
 

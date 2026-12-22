@@ -87,6 +87,7 @@ impl Phrase {
         usize::from(u16::from_be_bytes([entry[7], entry[8]]) & 0x7fff)
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     fn pcm(self) -> Vec<i16> {
         let rom = BANKS[0];
         let offset = self.descriptor();
@@ -130,15 +131,6 @@ impl Phrase {
 pub struct Recording {
     pub code: String,
     pub pcm: Vec<i16>,
-}
-
-impl From<Phrase> for Recording {
-    fn from(phrase: Phrase) -> Self {
-        Self {
-            code: phrase.code.into(),
-            pcm: phrase.pcm(),
-        }
-    }
 }
 
 pub struct Playback {

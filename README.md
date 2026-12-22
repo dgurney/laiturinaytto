@@ -117,6 +117,10 @@ target/release/laiturinaytto --export-audio ./announcements
 
 ## Original controller
 
+Choose **F1 → Display → Show serial output** to see the bytes the display controller reads and writes on its modem and speech ports. The monitor opens in a separate desktop window or over the sign on the web. It keeps the last 512 lines while closed. Switch between **Text** and **Hex**, or use **Copy all** to copy the current format.
+
+Try **Display → Boot** to see the display send `@E+.` and read `\r` from the speech unit. **Custom text → Show text** sends modem packets. Press **A** on a departure with an announcement to see the display request the phrase. **Host** marks commands sent directly to the speech unit by the **Audio** recording buttons, **Play all**, `say`, or `--gsp`.
+
 The [six station commands](docs/firmware.md) use a simulated 600 baud link. The emulator keeps message edits in memory and never opens a physical serial port.
 
 | F1 tab | What to try |
@@ -124,7 +128,7 @@ The [six station commands](docs/firmware.md) use a simulated 600 baud link. The 
 | **Custom text** | **Show text** sends the top row, then the bottom row, and clears the minutes and train. **24 columns** and **6 columns** scroll only the top line. **2 min countdown** adds a timer and train. |
 | **Pixels** | **Modem → Send** approximates a [picture with three text commands](docs/firmware.md#pictures-over-the-modem). **Copy packets** puts them on the clipboard. The CLI equivalents are `--modem-image FILE.png` and `--encode-image FILE.png`. |
 | **Display** | **Wait for modem** sends a clear command at 600 baud. Once the transfer finishes, a timer above the LCDs counts up until the firmware shows its [idle message](docs/firmware.md#changing-the-idle-screen) after about 2½–3 minutes. **Return to service** resumes the selected program. **Self-test** runs the hardware checks. Use **Rear face** to inspect the other output. |
-| **Audio** | **Play all** reads the directory alphabetically. **ROM cycle** plays each recording twice in storage order. |
+| **Audio** | In the departure loop, **Auto announce** includes the phrase in the station command. The sign announces when it processes the departure and repeats about every 30 simulated seconds. **Play all** reads the directory alphabetically. **ROM cycle** plays each recording twice in storage order. |
 
 ```sh
 sign=target/release/laiturinaytto
@@ -156,7 +160,7 @@ Try `--gsp 'IK KP MM.'` to queue three announcements. The [speech guide](docs/sp
 
 [x80-core](https://crates.io/crates/x80-core) runs the original 8085 firmware at 3.072 MHz. The emulator models the 8155 timer (150 Hz), the station link (600 baud, 7E1), and both faces' shift registers and row latches.
 
-A second serial port (9,600 baud, 8N1) connects the optional speech unit. [mc6801-core](https://crates.io/crates/mc6801-core) runs its Hitachi firmware. The app decodes the 8 kHz µ-law output. The `say` and `--export-audio` shortcuts extract clips directly from the five speech EPROMs.
+A second serial port (9,600 baud, 8N1) connects the optional speech unit. [mc6801-core](https://crates.io/crates/mc6801-core) runs its Hitachi firmware. The app decodes the 8 kHz µ-law output. The [departure loop](docs/speech.md#departure-loop) sends speech codes over the modem to the display controller. Only `--export-audio` extracts clips directly from the five speech EPROMs.
 
 In **Now playing**, long titles and artist names scroll in overlapping steps. While the timer runs, each line stays on its opening words for 30 seconds between passes. Text and time share the same 600-baud link. Sending `0:05` and `4:00` together in the ROM’s narrow, centred digits takes about 1.13 seconds, so the timer can still skip seconds, especially when text moves.
 

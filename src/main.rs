@@ -11,6 +11,7 @@ mod live;
 mod machine;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod music;
+mod serial;
 mod service;
 mod speech;
 #[cfg(target_arch = "wasm32")]
@@ -22,7 +23,7 @@ use controls::Tab;
 use eframe::egui::{self, Color32, Key};
 use face::{Appearance, Face};
 use service::{Clock, Custom, Mode, Platform, Schedule, Source};
-use speech::{Playback, Recording, gsp::Gsp};
+use speech::{Phrase, Playback, Recording, gsp::Gsp};
 use web_time::{Duration, Instant};
 #[cfg(not(target_arch = "wasm32"))]
 use {
@@ -82,6 +83,7 @@ struct App {
     demo_error: String,
     audio: Option<Playback>,
     gsp: Gsp,
+    monitor: serial::Monitor,
     audio_error: String,
     image_error: String,
     drawing: bool,
@@ -127,6 +129,7 @@ impl App {
             volume: settings.volume,
             audio: None,
             gsp: Gsp::default(),
+            monitor: Default::default(),
             audio_error: String::new(),
             image_error: String::new(),
             drawing: false,
@@ -165,10 +168,28 @@ impl App {
         ctx.request_repaint();
     }
 
-    fn play(&mut self, phrase: impl Into<Recording>) {
+    fn announce(&mut self, phrase: Phrase) {
+        if self.platform.mode == Mode::Service {
+            self.platform.announce(phrase);
+        } else {
+            self.preview_phrase(phrase);
+        }
+    }
+
+    fn preview_phrase(&mut self, phrase: Phrase) {
+        self.play_direct(format!("{}.", phrase.code).as_bytes());
+    }
+
+    fn play_direct(&mut self, command: &[u8]) {
+        let output = Gsp::default().send(command).unwrap();
+        self.platform.serial.direct(command, &output.serial);
+        self.play(output.recording().unwrap());
+    }
+
+    fn play(&mut self, recording: Recording) {
         self.audio = None;
         self.audio_error.clear();
-        match Playback::start(phrase.into(), self.volume) {
+        match Playback::start(recording, self.volume) {
             Ok(audio) => self.audio = Some(audio),
             Err(error) => self.audio_failed(&error),
         }
@@ -279,15 +300,23 @@ impl App {
             Command::Packet(packet) => self.platform.direct().transmit(packet),
             Command::Marquee(frames) => self.platform.direct().repeat(frames),
             Command::Rear(rear) => self.platform.rear = rear,
-            Command::Gsp(input) => match self.gsp.execute(input) {
-                Ok(output) => {
-                    print!("{output}");
-                    if let Some(recording) = output.recording() {
-                        self.play(recording);
+            Command::Gsp(input) => {
+                let output = match input {
+                    speech::gsp::Input::Serial(bytes) => self.gsp.send(&bytes).inspect(|output| {
+                        self.platform.serial.direct(&bytes, &output.serial);
+                    }),
+                    other => self.gsp.execute(other),
+                };
+                match output {
+                    Ok(output) => {
+                        print!("{output}");
+                        if let Some(recording) = output.recording() {
+                            self.play(recording);
+                        }
                     }
+                    Err(error) => eprintln!("{error}"),
                 }
-                Err(error) => eprintln!("{error}"),
-            },
+            }
             Command::Frame(frame) => {
                 self.platform.art = *frame;
                 self.platform.mode = Mode::Artwork;
@@ -309,7 +338,7 @@ impl App {
                 self.platform.modem_text(&text);
                 self.draft = text;
             }
-            Command::Say(p) => self.play(p),
+            Command::Say(p) => self.preview_phrase(p),
             Command::Stop => self.audio = None,
             Command::Clock(clock) => self.clock = clock,
             Command::Pause(p) => {
@@ -453,7 +482,7 @@ impl App {
         if pressed(Key::A)
             && let Some(p) = self.platform.schedule.active().phrase(&self.platform.bank)
         {
-            self.play(p);
+            self.announce(p);
         }
     }
 }
@@ -491,9 +520,9 @@ impl eframe::App for App {
             }
         }
         if (self.demo.is_none() || !self.platform.source.is_loop())
-            && let Some(phrase) = self.platform.advance(dt)
+            && let Some(recording) = self.platform.advance(dt)
         {
-            self.play(phrase);
+            self.play(recording);
         }
         self.handle_input(ctx);
         if !self.confirm_reset {
@@ -571,6 +600,7 @@ impl eframe::App for App {
                     self.overlay(ctx);
                 }
             });
+        self.monitor.show(ctx, &mut self.platform.serial);
         if self.confirm_reset && self.reset_dialog(ctx) {
             self.full_reset(ctx);
             if self.persist
