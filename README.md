@@ -85,7 +85,7 @@ Both text modes leave the departure loop untouched. **Return to service** resume
 
 ## CLI and scripting
 
-Run with `--help` for all flags and `--stdin` commands. Direct display flags skip the ~15s boot sequence.
+Run with `--help` for all flags and `--stdin` commands. Direct display flags skip the 10.26-second boot sequence.
 
 ```sh
 target/release/laiturinaytto --live "Itäkeskus 1"

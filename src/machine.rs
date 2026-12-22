@@ -248,11 +248,19 @@ pub struct Machine {
 impl Machine {
     fn initial() -> &'static Self {
         static BOOT: OnceLock<Machine> = OnceLock::new();
-        BOOT.get_or_init(|| Self::power_on(false, None))
+        BOOT.get_or_init(|| Self::power_on(true, None))
     }
 
     pub fn boot() -> Self {
         Self::initial().clone()
+    }
+
+    #[cfg(test)]
+    fn without_speech() -> Self {
+        static UNPLUGGED: OnceLock<Machine> = OnceLock::new();
+        UNPLUGGED
+            .get_or_init(|| Self::power_on(false, None))
+            .clone()
     }
 
     pub fn for_loop() -> (Self, Vec<Message>) {
@@ -306,11 +314,6 @@ impl Machine {
             frame.lines[0] = *line;
         }
         frame
-    }
-
-    pub fn with_speech() -> Self {
-        static CONNECTED: OnceLock<Machine> = OnceLock::new();
-        CONNECTED.get_or_init(|| Self::power_on(true, None)).clone()
     }
 
     fn power_on(speech: bool, trace: Option<probe::Trace>) -> Self {
@@ -808,7 +811,7 @@ mod tests {
     }
 
     #[test]
-    fn boot_timing_matches_hardware() {
+    fn boot_timing_without_speech_matches_hardware() {
         // First clock of each transfer, in microseconds on the Hacklab capture.
         let captured = [
             6_891_120, 7_072_736, 7_254_359, 7_361_368, 7_542_988, 7_724_610, 7_997_096,
@@ -816,7 +819,7 @@ mod tests {
             15_717_197, 17_363_667, 20_854_476, 21_036_084, 21_217_697, 21_324_686, 21_506_296,
             21_687_907,
         ];
-        let actual = &Machine::initial().board.lcd.transfers;
+        let actual = &Machine::without_speech().board.lcd.transfers;
         assert_eq!(actual.len(), captured.len());
         for (i, &start) in actual.iter().enumerate() {
             let time = (start - actual[0]) * 1_000_000 / CPU_HZ;
@@ -828,8 +831,8 @@ mod tests {
     }
 
     #[test]
-    fn boot_matches_logic_traces() {
-        let m = Machine::boot();
+    fn boot_without_speech_matches_logic_traces() {
+        let m = Machine::without_speech();
         // Polynomial fingerprints of the 2208 data writes in 3-ulam-hog and print-spa{2,1,0}.
         let actual: Vec<u64> = m
             .board
@@ -987,7 +990,7 @@ mod tests {
 
     #[test]
     fn native_session() {
-        let mut link = Machine::with_speech();
+        let mut link = Machine::boot();
         let mut m = Machine::boot();
         link.transmit(Packet::parse("0200400E02062323MM30").unwrap());
         let voice = link.advance(3.);

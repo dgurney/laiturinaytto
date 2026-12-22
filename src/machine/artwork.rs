@@ -338,7 +338,7 @@ mod tests {
         original.text(0, "Café\tÅÄÖ\tABC", '0', 'l');
         original.text(1, "HELLO    WORLD", 'b', 'l');
         original.send(Packet::Write(b"32000blT\t\x7f\x7f\x7f\x7f\x7f".to_vec()));
-        let mut copy = Machine::with_speech();
+        let mut copy = Machine::boot();
         for packet in original.display().modem_packets() {
             copy.send(packet);
         }

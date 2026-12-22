@@ -236,7 +236,7 @@ fn writes(
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run(input: impl BufRead, out: &mut impl Write) -> io::Result<()> {
-    let mut sign = Machine::with_speech();
+    let mut sign = Machine::boot();
     let mut gsp = Gsp::default();
     for line in input.lines() {
         let line = line?;

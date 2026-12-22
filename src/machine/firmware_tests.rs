@@ -92,12 +92,12 @@ fn accent_spacing_respects_the_selected_layout_and_explicit_controls() {
 
 #[test]
 fn status_and_last_departure_are_different_reads() {
-    let mut unplugged = Machine::boot();
+    let mut unplugged = Machine::without_speech();
     write(&mut unplugged, "0200400S");
     assert_eq!(read(&mut unplugged), b"02004F0F0");
     assert_eq!(read(&mut unplugged), b"02004OF0");
 
-    let mut sign = Machine::with_speech();
+    let mut sign = Machine::boot();
     write(&mut sign, "0200400S");
     assert_eq!(read(&mut sign), b"02004F0O");
     write(&mut sign, "0200400L");
@@ -116,7 +116,7 @@ fn status_and_last_departure_are_different_reads() {
 
 #[test]
 fn read_bcc_can_be_etx_but_the_transmitter_stops_at_etb() {
-    let mut sign = Machine::boot();
+    let mut sign = Machine::without_speech();
     write(&mut sign, "12000blTq"); // Reply BCC 03h.
     assert_eq!(read(&mut sign), b"12000blLq");
     write(&mut sign, "12000blTe"); // Reply BCC 17h.
@@ -133,7 +133,7 @@ fn station_recovers_from_an_enquiry_inside_a_raw_write() {
         body.extend_from_slice(&[0; 14]); // Let the ROM finish ACK 1 before EOT.
         body.push(4);
         body.extend_from_slice(enquiry);
-        let mut sign = Machine::boot();
+        let mut sign = Machine::without_speech();
         sign.transmit(Packet::Write(body));
         sign.advance_pending(2.);
         assert!(!sign.busy());
@@ -176,7 +176,7 @@ fn station_link_carries_seven_bits_including_the_checksum() {
 
 #[test]
 fn a_blink_during_enquiry_does_not_lose_the_session() {
-    let mut sign = Machine::with_speech();
+    let mut sign = Machine::boot();
     write(&mut sign, "0200400E02162323MM30");
     write(&mut sign, "0200400S");
     assert_eq!(read(&mut sign), b"02004OO");
@@ -188,7 +188,7 @@ fn a_blink_during_enquiry_does_not_lose_the_session() {
 
 #[test]
 fn independent_keys_latest_version_and_literal_fallback() {
-    let mut sign = Machine::boot();
+    let mut sign = Machine::without_speech();
     let mut reference = Machine::boot();
     write(&mut sign, "0200400E0000HIOK0000");
     assert_eq!(sign.display().lines[0], reference.text(0, "HI", '0', 'l'));
@@ -240,7 +240,7 @@ fn text_and_clear_address_each_face_but_the_minute_update_always_uses_front() {
 
 #[test]
 fn rear_clear_preserves_the_front_and_s00_resumes_the_saved_countdown() {
-    let mut sign = Machine::with_speech();
+    let mut sign = Machine::boot();
     write(&mut sign, "0200400E02060000MM30");
     assert_eq!(sign.advance(0.).unwrap().code, "MM");
     let two = sign.display().info;
@@ -276,7 +276,7 @@ fn rear_clear_preserves_the_front_and_s00_resumes_the_saved_countdown() {
 
 #[test]
 fn keepalive_postpones_the_configurable_fallback() {
-    let mut sign = Machine::with_speech();
+    let mut sign = Machine::boot();
     write(&mut sign, "1B00401DNo service");
     write(&mut sign, "2B00401DClosed");
     write(&mut sign, "12000blTNotice");
@@ -374,7 +374,7 @@ fn max_frame_and_recovery_from_two_ticks_during_a_frame() {
 
 #[test]
 fn marquee_shifts_whole_modules_and_stops_on_the_next_command() {
-    let mut sign = Machine::with_speech();
+    let mut sign = Machine::boot();
     write(&mut sign, "22000blTSTATIC");
     let bottom = sign.display().lines[1];
     let frames = Packet::marquee("ABCDE12345HELSINKI METRO", false);
@@ -426,7 +426,7 @@ fn switch_test_selects_each_side_and_waits_at_the_watchdog() {
 
 #[test]
 fn station_uses_first_two_speech_characters_and_repeats_until_zero() {
-    let mut sign = Machine::with_speech();
+    let mut sign = Machine::boot();
     write(&mut sign, "0200400E01041111KP99");
     assert_eq!(sign.advance(0.).unwrap().code, "KP");
     assert_eq!(sign.advance(30.), None);
@@ -443,7 +443,7 @@ fn station_uses_first_two_speech_characters_and_repeats_until_zero() {
 
 #[test]
 fn speech_handshake_times_out_while_the_box_is_playing() {
-    let mut sign = Machine::with_speech();
+    let mut sign = Machine::boot();
     write(&mut sign, "0200400E02041111MM30");
     assert_eq!(sign.advance(0.).unwrap().code, "MM");
     write(&mut sign, "0200400E02041111KP30");
@@ -470,7 +470,7 @@ fn minutes_are_literal_until_the_first_decrement() {
 fn memory_initialisation_runs_only_on_a_disposable_bank() {
     // Exercise the service command directly. The normal packet parser excludes it.
     assert!(Packet::parse("0000400D").is_err());
-    let mut sign = Machine::with_speech();
+    let mut sign = Machine::boot();
     sign.send(Packet::Write(b"0000400D".to_vec()));
     assert_eq!(&sign.board.memory[0xc001..0xc006], b"000\x10\xc0");
     assert_eq!(&sign.board.memory[0xc00a..0xc010], b"MHELS\x17");
@@ -478,7 +478,7 @@ fn memory_initialisation_runs_only_on_a_disposable_bank() {
     write(&mut sign, "0200400S");
     assert_eq!(read(&mut sign), b"02000OO");
     write(&mut sign, "0200000E000023230000");
-    let mut original = Machine::with_speech();
+    let mut original = Machine::boot();
     assert_eq!(sign.display().lines[0], original.text(0, "23", '0', 'l'));
     assert_eq!(&original.board.memory[0xc000..0xe000], TEXT);
 }
@@ -499,7 +499,7 @@ fn six_ticks_can_abandon_an_acknowledged_t() {
 #[test]
 fn oversized_station_frames_cancel_instead_of_retrying_forever() {
     for length in [127, 164, 230, 512] {
-        let mut sign = Machine::with_speech();
+        let mut sign = Machine::boot();
         sign.transmit(Packet::Write(vec![b')'; length]));
         sign.advance_pending(20.);
         assert!(!sign.busy(), "length {length}");

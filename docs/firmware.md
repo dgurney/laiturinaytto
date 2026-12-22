@@ -274,7 +274,7 @@ The routine at `0651–0777` builds replies from saved commands and status. It c
 
 Immediately after boot, `S` followed by `read` gives `02004F0O` with a speech unit or `02004F0F0` without one. A bare `read` before any write starts with two NUL bytes (`00`).
 
-The emulated station link starts with speech attached. The normal boot animation matches the recorded startup without speech, including three `Test: SPA` probes. Compare them with [`boot` and `boot no-speech`](speech.md#detecting-the-unit-at-startup).
+The emulator starts with the speech unit connected. It shows `Test: SPA 2` once and enters service after 10.26 seconds. With the unit disconnected, the sign also shows `Test: SPA 1` and `Test: SPA 0`. Compare the two sequences with [`boot` and `boot no-speech`](speech.md#detecting-the-unit-at-startup).
 
 ## The message bank
 

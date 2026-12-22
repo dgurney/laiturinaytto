@@ -31,9 +31,9 @@ fn modem_cases(stateful: bool) {
         b"12000blS\x03\x6d\0\0\0\x000401\x05",
     ];
     let boot = if stateful {
-        Machine::with_speech()
-    } else {
         Machine::boot()
+    } else {
+        Machine::without_speech()
     };
     let mut sign = boot.clone();
     let mut rng = 0x123456789abcdef;
@@ -212,7 +212,7 @@ fn fuzz_modem_all_commands_stateful() {
 }
 
 fn raw_modem_cases(stateful: bool) {
-    let boot = Machine::with_speech();
+    let boot = Machine::boot();
     let mut sign = boot.clone();
     let mut rng = 0x7ad34b2c819e605f;
     let mut history = Vec::new();
@@ -296,7 +296,7 @@ fn raw_modem_cases(stateful: bool) {
 #[test]
 fn modem_command_corpus_smoke() {
     for body in MODEM_SEEDS {
-        let mut sign = Machine::with_speech();
+        let mut sign = Machine::boot();
         sign.transmit(Packet::Write(body.to_vec()));
         finish(&mut sign);
         recovery(&mut sign);
@@ -306,7 +306,7 @@ fn modem_command_corpus_smoke() {
 #[test]
 #[ignore]
 fn fuzz_modem_fields_and_lengths() {
-    let boot = Machine::with_speech();
+    let boot = Machine::boot();
     let mut total = 0;
     let mut known_faults = 0;
     for seed in MODEM_SEEDS.iter().filter(|s| s.len() >= 8) {
@@ -356,7 +356,7 @@ fn exercise_raw(boot: &Machine, body: Vec<u8>) -> bool {
 #[test]
 #[ignore]
 fn fuzz_modem_message_bank_full() {
-    let mut sign = Machine::with_speech();
+    let mut sign = Machine::boot();
     // Append beyond the 8 KiB bank, recalling each new key and the idle key.
     for case in 0..200 {
         let row = case % 2 + 1;
@@ -481,7 +481,7 @@ fn zero_row_uses_instructions_as_a_layout_table() {
         (b"\x00300400N00".as_slice(), 0x043f),
         (b"0200TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT".as_slice(), 0x043e),
     ] {
-        let mut sign = Machine::with_speech();
+        let mut sign = Machine::boot();
         sign.transmit(Packet::Write(body.to_vec()));
         let mut lookup = false;
         let mut layout = false;
@@ -504,13 +504,13 @@ fn zero_row_uses_instructions_as_a_layout_table() {
         assert!(sign.board.lcd.lower.len() <= 1280);
         let mut valid = body.to_vec();
         valid[0] = b'1';
-        exercise_raw(&Machine::with_speech(), valid);
+        exercise_raw(&Machine::boot(), valid);
     }
 }
 
 #[test]
 fn short_text_after_overflow_corrupts_the_bank_pointer() {
-    let mut sign = Machine::with_speech();
+    let mut sign = Machine::boot();
     let mut body = b"120000mT".to_vec();
     body.extend(vec![b'i'; 126]);
     sign.transmit(Packet::Write(body));

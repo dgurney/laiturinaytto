@@ -315,7 +315,7 @@ impl Platform {
     pub fn direct(&mut self) -> &mut Machine {
         self.custom_text = None;
         self.mode = Mode::Direct;
-        self.link.get_or_insert_with(Machine::with_speech)
+        self.link.get_or_insert_with(Machine::boot)
     }
 
     pub fn wait_for_modem(&mut self) {
@@ -770,32 +770,34 @@ mod tests {
     }
 
     #[test]
-    fn startup_shows_the_rom_checks_before_starting_service() {
+    fn startup_detects_speech_on_the_first_probe_before_starting_service() {
         let mut p = Platform::new(Schedule::default());
         let mut last = 0.;
-        let mut screens = Vec::new();
-        for (t, blank) in [
-            (1.289, true),
-            (1.291, false),
-            (6.323, false),
-            (6.325, true),
-            (7.367, true),
-            (7.369, false),
-            (9.014, false),
-            (10.658, false),
-            (14.146, false),
-            (14.148, true),
-            (14.905, true),
+        for (t, lit) in [
+            (1.289, 0),
+            (1.291, 560), // ULAM-H0G
+            (6.323, 560),
+            (6.325, 0),
+            (7.367, 0),
+            (7.369, 274), // Test: SPA 2
+            (9.500, 274),
+            (9.501, 0),
+            (10.259, 0),
         ] {
             assert_eq!(p.advance(t - last), None);
-            assert_eq!(p.frame() == Display::default(), blank, "{t}");
-            if !blank && !screens.contains(&p.frame().lines[0]) {
-                screens.push(p.frame().lines[0]);
-            }
+            assert!(matches!(p.mode, Mode::Boot(_)));
+            let frame = p.frame();
+            assert_eq!(
+                frame.lines[0].iter().map(|x| x.count_ones()).sum::<u32>(),
+                lit,
+                "{t}"
+            );
+            assert_eq!(frame.lines[1], [0; 96]);
+            assert_eq!(frame.info, [0; 48]);
             last = t;
             assert_eq!(p.remaining, 150.);
         }
-        assert_eq!(screens.len(), 4);
+        assert!((10.259..10.260).contains(&Machine::boot_duration()));
         p.advance(Machine::boot_duration() + 1. - last);
         assert!(p.mode == Mode::Service);
         assert_eq!(p.remaining, 149.);
