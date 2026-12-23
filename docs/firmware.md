@@ -247,7 +247,7 @@ Both text rows always go to the front (`0CCB` and `0D09`). The face byte control
 
 ## Reading the controller
 
-In the modem console, **Read status** and **Last departure** each send the selector and request the reply. In **Text** view the **Modem reply** line explains the status codes or departure fields alongside the bytes.
+In the modem console, **Read status** and **Last departure** each send the selector and request the reply. In **Text** view the **Modem reply** line explains the status codes or departure fields. Hover over the line to see the bytes.
 
 For manual control, write `S` or `L` to select a reply, then issue `read`. Multiple `--packet` and `--read` flags share a session. The window prints replies to standard output.
 

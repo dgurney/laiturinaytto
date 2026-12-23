@@ -4,7 +4,10 @@ use crate::{
     controls,
     machine::{Packet, SERIAL_GAP, Serial, SerialByte},
     service::Platform,
-    speech::gsp::Input,
+    speech::{
+        PHRASES,
+        gsp::{Input, Output},
+    },
 };
 use eframe::egui;
 use std::collections::VecDeque;
@@ -13,31 +16,138 @@ use std::fmt::Write;
 const MAX_ROWS: usize = 512;
 const MAX_BYTES: usize = 160;
 
+enum Source {
+    Wire(Serial),
+    ModemReply,
+    Host(Option<Summary>),
+    SpeechReply,
+    Ignored,
+    Error(&'static str),
+}
+
+#[derive(Clone)]
+enum Summary {
+    Command(&'static str, String),
+    Reply(String),
+    Signal(&'static str),
+    Error(&'static str),
+}
+
+enum Tone {
+    Normal,
+    Muted,
+    Action,
+    Error,
+}
+
 struct Row {
-    label: &'static str,
+    source: Source,
     bytes: Vec<u8>,
 }
 
 impl Row {
-    fn line(&self, hex: bool) -> String {
-        if self.bytes.is_empty() {
-            return self.label.to_owned();
+    fn label(&self) -> &'static str {
+        match self.source {
+            Source::Wire(Serial::ToStation) => "Display → Modem",
+            Source::Wire(Serial::FromStation) => "Modem → Display",
+            Source::Wire(Serial::ToSpeech) => "Display → Speech",
+            Source::Wire(Serial::FromSpeech) => "Speech → Display",
+            Source::ModemReply => "Modem reply",
+            Source::Host(_) => "Host → Speech",
+            Source::SpeechReply => "Speech → Host",
+            Source::Ignored => "Ignored (busy)",
+            Source::Error(message) => message,
         }
-        let mut line = format!("{:<18}", self.label);
-        if hex {
-            for byte in &self.bytes {
-                write!(line, " {byte:02X}").unwrap();
-            }
-        } else {
-            write!(line, " {}", self.bytes.escape_ascii()).unwrap();
-            if self.label == "Modem reply"
-                && let Some(summary) = modem::describe_reply(&self.bytes)
-            {
-                write!(line, "   {summary}").unwrap();
-            }
-        }
-        line
     }
+
+    fn summary(&self) -> Option<Summary> {
+        match &self.source {
+            Source::Wire(Serial::FromStation) => modem::from_station(&self.bytes),
+            Source::Wire(Serial::ToStation) => modem::to_station(&self.bytes),
+            Source::ModemReply => modem::describe_reply(&self.bytes).map(Summary::Reply),
+            Source::Wire(Serial::ToSpeech) => speech_command(&self.bytes),
+            Source::Wire(Serial::FromSpeech) | Source::SpeechReply => match self.bytes.as_slice() {
+                b"\r" => Some(Summary::Signal("Speech unit connected")),
+                b".\r\n:" | b"\r\n:" | b"\r \r:" => Some(Summary::Signal("Speech prompt")),
+                _ => None,
+            },
+            Source::Host(summary) => summary.clone(),
+            Source::Ignored | Source::Error(_) => None,
+        }
+    }
+
+    // Decoded rows keep the original bytes for the tooltip and clipboard.
+    fn format(&self, hex: bool, mut append: impl FnMut(&str, Tone)) -> Option<String> {
+        use Tone::*;
+        if self.bytes.is_empty() {
+            append(self.label(), Error);
+        } else if hex {
+            let mut raw = format!("{:<18}", self.label());
+            for byte in &self.bytes {
+                write!(raw, " {byte:02X}").unwrap();
+            }
+            append(&raw, Normal);
+        } else {
+            append(&format!("{:<19}", self.label()), Muted);
+            let raw = self.bytes.escape_ascii().to_string();
+            match self.summary() {
+                Some(Summary::Command(action, detail)) => {
+                    append(action, Action);
+                    if !detail.is_empty() {
+                        append(&format!(" {detail}"), Normal);
+                    }
+                }
+                Some(Summary::Signal(signal)) => append(signal, Muted),
+                Some(Summary::Error(message)) => append(message, Error),
+                Some(Summary::Reply(reply)) => append(&reply, Normal),
+                None => {
+                    append(&raw, Normal);
+                    return None;
+                }
+            }
+            return Some(raw);
+        }
+        None
+    }
+
+    fn line(&self, hex: bool) -> String {
+        let mut text = String::new();
+        let raw = self.format(hex, |part, _| text.push_str(part));
+        if let Some(raw) = raw {
+            write!(text, "   {raw}").unwrap();
+        }
+        text
+    }
+}
+
+fn speech_command(bytes: &[u8]) -> Option<Summary> {
+    let action = match bytes {
+        b"@I.@E-." => "Reset speech · Echo off",
+        b"@I." => "Reset speech",
+        b"@E+." => "Echo on",
+        b"@E-." => "Echo off",
+        b"@R." => "Replay",
+        b"@A+." => "Open directory with sound",
+        b"@A-." => "Open silent directory",
+        b"@E+.@A-.A" => "Echo on · List recordings",
+        b"@L+." => "Raise speech level",
+        b"@L-." => "Lower speech level",
+        [b'@', b'L', level @ b'0'..=b'7', b'.'] => {
+            return Some(Summary::Command(
+                "Set speech level",
+                char::from(*level).to_string(),
+            ));
+        }
+        b"@F+." => "Fallback on",
+        b"@F-." => "Fallback off",
+        b"\x1b" => "Leave directory",
+        [b'.', a, b, b'.'] => {
+            let phrase = PHRASES.iter().find(|p| p.code.as_bytes() == [*a, *b])?;
+            return Some(Summary::Command("Play", phrase.name.into()));
+        }
+        _ => return None,
+    };
+    Some(Summary::Command(action, String::new()))
 }
 
 #[derive(Default)]
@@ -47,60 +157,78 @@ pub struct Log {
 }
 
 impl Log {
-    fn push(&mut self, label: &'static str, bytes: &[u8]) {
+    fn push(&mut self, source: Source, bytes: &[u8]) {
         if self.rows.len() == MAX_ROWS {
             self.rows.pop_front();
         }
         self.rows.push_back(Row {
-            label,
+            source,
             bytes: bytes.to_vec(),
         });
     }
 
     pub fn extend(&mut self, events: impl Iterator<Item = SerialByte>) {
         for event in events {
-            let direction = match event.direction {
-                Serial::ToStation => "Display → Modem",
-                Serial::FromStation => "Modem → Display",
-                Serial::ToSpeech => "Display → Speech",
-                Serial::FromSpeech => "Speech → Display",
-            };
             if let Some(row) = self.rows.back_mut()
-                && row.label == direction
+                && matches!(row.source, Source::Wire(direction) if direction == event.direction)
                 && row.bytes.len() < MAX_BYTES
                 && event.cycles.wrapping_sub(self.last_cycle) < SERIAL_GAP
             {
                 row.bytes.push(event.byte);
             } else {
-                self.push(direction, &[event.byte]);
+                self.push(Source::Wire(event.direction), &[event.byte]);
             }
             self.last_cycle = event.cycles;
         }
     }
 
     pub fn error(&mut self, message: &'static str) {
-        self.push(message, &[]);
+        self.push(Source::Error(message), &[]);
     }
 
     pub fn reply(&mut self, reply: &Result<Vec<u8>, &'static str>) {
         match reply {
-            Ok(bytes) => self.push("Modem reply", bytes),
+            Ok(bytes) => self.push(Source::ModemReply, bytes),
             Err(error) => self.error(error),
         }
     }
 
     pub fn ignored(&mut self, bytes: &[u8]) {
         if !bytes.is_empty() {
-            self.push("Ignored (busy)", bytes);
+            self.push(Source::Ignored, bytes);
         }
     }
 
-    pub fn direct(&mut self, command: &[u8], reply: &[u8]) {
-        for bytes in command.chunks(MAX_BYTES) {
-            self.push("Host → Speech", bytes);
+    pub fn direct(&mut self, command: &[u8], output: &Output, directory: bool) {
+        if !command.is_empty() {
+            let summary = if !output.phrases.is_empty() {
+                let action = match command {
+                    b"@R." => "Replay",
+                    [b'@', b'E', b'+', b'.', ..] => "Echo on · Play",
+                    _ => "Play",
+                };
+                let sequence = output
+                    .phrases
+                    .chunk_by(|a, b| a == b)
+                    .map(|group| match group {
+                        [(phrase, _)] => phrase.name.to_string(),
+                        _ => format!("{} × {}", group.len(), group[0].0.name),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" → ");
+                Some(Summary::Command(action, sequence))
+            } else if directory && command != b"\x1b" {
+                Some(Summary::Command(
+                    "Directory input",
+                    command.escape_ascii().to_string(),
+                ))
+            } else {
+                speech_command(command)
+            };
+            self.push(Source::Host(summary), command);
         }
-        for bytes in reply.chunks(MAX_BYTES) {
-            self.push("Speech → Host", bytes);
+        for bytes in output.serial.chunks(MAX_BYTES) {
+            self.push(Source::SpeechReply, bytes);
         }
     }
 }
@@ -431,7 +559,8 @@ impl Monitor {
 
 fn toolbar(ui: &mut egui::Ui, log: &mut Log, hex: &mut bool) {
     ui.horizontal_wrapped(|ui| {
-        ui.selectable_value(hex, false, "Text");
+        ui.selectable_value(hex, false, "Text")
+            .on_hover_text("Hover over a decoded line to see the bytes. Copy all includes both.");
         ui.selectable_value(hex, true, "Hex");
         ui.separator();
         if ui
@@ -460,17 +589,27 @@ fn traffic(ui: &mut egui::Ui, log: &Log, hex: bool) {
         return;
     }
     let height = ui.text_style_height(&egui::TextStyle::Monospace);
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
     egui::ScrollArea::both()
         .auto_shrink(false)
         .stick_to_bottom(true)
         .show_rows(ui, height, log.rows.len(), |ui, range| {
             for index in range {
                 let row = &log.rows[index];
-                let mut line = egui::RichText::new(row.line(hex)).monospace();
-                if row.bytes.is_empty() {
-                    line = line.color(ui.visuals().error_fg_color);
+                let mut line = egui::text::LayoutJob::default();
+                let raw = row.format(hex, |text, tone| {
+                    let color = match tone {
+                        Tone::Normal => ui.visuals().text_color(),
+                        Tone::Muted => ui.visuals().weak_text_color(),
+                        Tone::Action => ui.visuals().selection.stroke.color,
+                        Tone::Error => ui.visuals().error_fg_color,
+                    };
+                    line.append(text, 0., egui::TextFormat::simple(font.clone(), color));
+                });
+                let response = ui.add(egui::Label::new(line).extend());
+                if let Some(raw) = raw {
+                    response.on_hover_text(egui::RichText::new(raw).monospace());
                 }
-                ui.add(egui::Label::new(line).extend());
             }
         });
 }
@@ -484,6 +623,60 @@ mod tests {
         service::{Content, Platform},
         speech::PHRASES,
     };
+
+    #[test]
+    fn text_explains_the_exchange_and_copy_keeps_the_wire_bytes() {
+        let mut platform = Platform::new(Default::default());
+        for body in ["1B00450D  Tapiolaan", "2B00450D  Till Hagalund"] {
+            platform.direct().transmit(Packet::parse(body).unwrap());
+        }
+        platform.advance(4.);
+        let rows = &platform.serial.rows;
+        let mut visible = String::new();
+        let tooltip = rows[2].format(false, |part, _| visible.push_str(part));
+        assert_eq!(
+            visible,
+            "Modem → Display    D  Store message 50 · Upper row · “  Tapiolaan”"
+        );
+        assert_eq!(tooltip.as_deref(), Some(r"\x021B00450D  Tapiolaan\x03D"));
+        assert_eq!(
+            rows[2].line(false),
+            format!("{visible}   {}", tooltip.unwrap())
+        );
+        assert_eq!(rows[0].line(true), "Modem → Display    30 31 05");
+        assert!(rows[1].line(false).contains("Ready to receive"));
+        assert!(rows[3].line(false).contains("Packet received"));
+        assert!(
+            rows[4]
+                .line(false)
+                .contains("End of transmission · Write request")
+        );
+        assert!(
+            rows[6]
+                .line(false)
+                .contains("Store message 50 · Lower row · “  Till Hagalund”")
+        );
+    }
+
+    #[test]
+    fn partial_and_corrupt_frames_stay_raw() {
+        let mut row = Row {
+            source: Source::Wire(Serial::FromStation),
+            bytes: b"\x020200400S\x03".to_vec(),
+        };
+        assert_eq!(row.line(false), r"Modem → Display    \x020200400S\x03");
+        row.bytes.push(b'?');
+        assert!(row.summary().is_none());
+        *row.bytes.last_mut().unwrap() = b'f';
+        assert!(row.line(false).contains("S  Select status"));
+        row.source = Source::Wire(Serial::ToStation);
+        assert!(row.summary().is_none());
+        row.bytes = crate::machine::NAK.to_vec();
+        assert!(matches!(
+            row.summary(),
+            Some(Summary::Error("Packet rejected"))
+        ));
+    }
 
     #[test]
     fn choosing_the_first_example_keeps_the_full_menu_height() {
@@ -618,7 +811,7 @@ mod tests {
         for text in [ik_queue(21).as_str(), "@I.", "@E+.@A-.A", "\x1b"] {
             app.send_serial(Port::Speech.parse(text).unwrap());
             let row = app.platform.serial.rows.back().unwrap();
-            assert_eq!(row.label, "Ignored (busy)");
+            assert_eq!(row.label(), "Ignored (busy)");
             assert_eq!(row.bytes, text.as_bytes());
             assert_eq!(app.speech_busy_until, end);
         }
@@ -638,8 +831,10 @@ mod tests {
         let rows = &app.platform.serial.rows;
         assert_eq!(rows[0].bytes, b"@E+.RL.");
         assert_eq!(rows[1].bytes, b"\r\n:RL.");
-        assert_eq!(rows[2].label, "Ignored (busy)");
+        assert_eq!(rows[2].label(), "Ignored (busy)");
         assert_eq!(rows[2].bytes, b"KP.");
+        assert!(rows[0].line(false).contains("Play Ruoholahti"));
+        assert!(rows[2].summary().is_none());
         app.stop_audio();
         assert_eq!(app.speech_status(), SpeechStatus::Ready);
         let next = app.speech_output(Input::serial("KP.").unwrap()).unwrap();
@@ -701,6 +896,7 @@ mod tests {
         let rows = &app.platform.serial.rows;
         assert_eq!(rows.len(), 6);
         assert_eq!(rows[2].bytes, b"K");
+        assert!(rows[2].line(false).contains("Directory input"));
         assert!(rows[3].bytes.starts_with(b"KP.\r\nMM."));
         assert_eq!(rows[4].bytes, [27]);
         assert_eq!(rows[5].bytes, b"\r \r:");
@@ -724,7 +920,7 @@ mod tests {
             rows[rows.len() - 2].line(true),
             "Incomplete or corrupt modem reply"
         );
-        assert_eq!(rows.back().unwrap().label, "Modem reply");
+        assert_eq!(rows.back().unwrap().label(), "Modem reply");
         assert_eq!(rows.back().unwrap().bytes, b"02004OO");
     }
 
@@ -740,11 +936,11 @@ mod tests {
         assert_eq!(rows.len(), 4);
         assert_eq!(rows[0].bytes, b"@I.@E-.");
         assert_eq!(rows[1].bytes, b"@E+.");
-        assert_eq!(rows[2].label, "Speech → Display");
+        assert_eq!(rows[2].label(), "Speech → Display");
         assert_eq!(rows[2].bytes, b"\r");
         assert_eq!(rows[3].bytes, b"@E-.");
         platform.advance(5.);
-        assert_eq!(platform.serial.rows[4].label, "Modem → Display");
+        assert_eq!(platform.serial.rows[4].label(), "Modem → Display");
         assert_eq!(platform.serial.rows.len(), 9);
     }
 
@@ -757,12 +953,18 @@ mod tests {
         platform.advance(3.);
         let rows = &platform.serial.rows;
         assert_eq!(rows[0].bytes, b"01\x05");
-        assert_eq!(rows[1].label, "Display → Modem");
-        assert_eq!(rows[5].label, "Display → Speech");
+        assert_eq!(rows[1].label(), "Display → Modem");
+        assert_eq!(rows[5].label(), "Display → Speech");
         assert_eq!(rows[5].bytes, b"@E+.");
         assert!(rows[6].line(false).ends_with(r".\r\n:"));
         assert!(rows[6].line(true).ends_with("2E 0D 0A 3A"));
         assert_eq!(rows[7].bytes, b".MM.");
+        assert!(
+            rows[2]
+                .line(false)
+                .contains("E  Departure · Rows 23 / 23 · 02 min · 6 cars · Mellunmäki")
+        );
+        assert!(rows[7].line(false).contains("Play Mellunmäki"));
     }
 
     fn departure(number: u8, auto: bool) -> Platform {
@@ -800,7 +1002,7 @@ mod tests {
             assert_eq!(recording.pcm, expected.pcm);
             assert_eq!(platform.serial.rows.len(), reference.rows.len());
             for (row, expected) in platform.serial.rows.iter().zip(reference.rows) {
-                assert_eq!(row.label, expected.label);
+                assert_eq!(row.label(), expected.label());
                 assert_eq!(row.bytes, expected.bytes);
             }
         }
@@ -822,7 +1024,7 @@ mod tests {
         }
         assert_eq!(platform.serial.rows.len(), 4);
         for row in &platform.serial.rows {
-            assert_eq!(row.label, "Display → Speech");
+            assert_eq!(row.label(), "Display → Speech");
             assert_eq!(row.bytes, b".MM.");
         }
         assert_eq!(platform.advance(2.), None);
@@ -860,7 +1062,7 @@ mod tests {
                 .serial
                 .rows
                 .iter()
-                .any(|row| row.line(false).contains("0200400E00162323MM30"))
+                .any(|row| { row.line(false).contains("0200400E00162323MM30") })
         );
         assert_eq!(platform.advance(30.).unwrap().code, "MM");
     }
@@ -891,9 +1093,16 @@ mod tests {
     fn direct_speech_history_keeps_the_latest_rows_and_bounds_long_replies() {
         let mut log = Log::default();
         for _ in 0..MAX_ROWS {
-            log.direct(b"@E+.", b"\r\n:");
+            log.direct(b"@E+.", &Output::default(), false);
         }
-        log.direct(b"@A-.A", &[b'A'; MAX_BYTES + 1]);
+        log.direct(
+            b"@A-.A",
+            &Output {
+                serial: vec![b'A'; MAX_BYTES + 1],
+                ..Default::default()
+            },
+            false,
+        );
         assert_eq!(log.rows.len(), MAX_ROWS);
         assert_eq!(log.rows[MAX_ROWS - 3].bytes, b"@A-.A");
         assert_eq!(log.rows[MAX_ROWS - 2].bytes.len(), MAX_BYTES);

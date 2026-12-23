@@ -48,7 +48,7 @@ For spoken departures, the sign counts down the whole minutes in the command. Th
 
 **Announce** and **A** resend the current departure with speech enabled. With **Auto announce** off, the station follows it with a silent departure to prevent repeats. Allow time for transmission and drawing. The speech unit can miss a request while busy.
 
-Open **F1 → Display → Serial console** to watch the exchange. For Mellunmäki, look for `MM30` in the modem packet. The display then sends `@E+.`, waits for the `:` prompt, and sends `.MM.`. The individual **Audio** buttons and `say` let you preview a phrase directly over the speech unit’s serial link without changing the displayed departure.
+Open **F1 → Display → Serial console** to watch the exchange. For Mellunmäki, look for **Departure**, **Echo on**, **Speech prompt**, and **Play Mellunmäki**. Hover over those lines to see the modem packet containing `MM30`, the echo command `@E+.`, the `:` prompt, and the play command `.MM.`. The individual **Audio** buttons and `say` let you preview a phrase directly over the speech unit’s serial link without changing the displayed departure.
 
 ## What the station can ask for
 

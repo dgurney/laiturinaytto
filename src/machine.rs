@@ -8,6 +8,7 @@ mod ports;
 pub mod probe;
 
 use crate::speech::{Phrase, Recording};
+pub(crate) use ports::{ACK0, ACK1, NAK, checksum};
 use ports::{Modem, SpeechPort, Timer};
 use std::{collections::VecDeque, sync::OnceLock};
 use x80_core::{
@@ -862,7 +863,11 @@ impl Packet {
     }
 
     pub fn parse(body: &str) -> Result<Self, String> {
-        let bytes = body.as_bytes();
+        Self::fields(body.as_bytes())?;
+        Ok(Self::Write(body.as_bytes().to_vec()))
+    }
+
+    pub fn fields(bytes: &[u8]) -> Result<(&[u8], &[u8]), String> {
         let Some((header, payload)) = bytes.split_at_checked(8) else {
             return Err("Missing controller packet header".into());
         };
@@ -888,7 +893,7 @@ impl Packet {
         if !valid || !header.iter().all(printable) {
             return Err("Expected a 7-bit T, E, N, D, S, or L packet".into());
         }
-        Ok(Self::Write(bytes.to_vec()))
+        Ok((header, payload))
     }
 }
 

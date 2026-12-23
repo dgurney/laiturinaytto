@@ -82,9 +82,9 @@ impl<const BYTE: u64> Uart<BYTE> {
     }
 }
 
-const ACK0: &[u8] = &[0x7f, 0x7f, 0x10, b'0', 0x7f, 0x7f];
-const ACK1: &[u8] = &[0x7f, 0x7f, 0x10, b'1', 0x7f, 0x7f];
-const NAK: &[u8] = &[0x7f, 0x7f, 0x15, 0x7f, 0x7f];
+pub(crate) const ACK0: &[u8] = &[0x7f, 0x7f, 0x10, b'0', 0x7f, 0x7f];
+pub(crate) const ACK1: &[u8] = &[0x7f, 0x7f, 0x10, b'1', 0x7f, 0x7f];
+pub(crate) const NAK: &[u8] = &[0x7f, 0x7f, 0x15, 0x7f, 0x7f];
 const EOT: u8 = 4;
 
 #[derive(Clone, Default)]
@@ -232,7 +232,7 @@ impl Modem {
     }
 }
 
-fn checksum(body: &[u8]) -> u8 {
+pub(crate) fn checksum(body: &[u8]) -> u8 {
     body.iter().fold(3, |acc, b| acc ^ b) // Include ETX, exclude STX.
 }
 

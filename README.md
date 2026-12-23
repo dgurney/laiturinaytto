@@ -134,7 +134,7 @@ Open **F1 → Display → Serial console** in a separate desktop window or over 
 
 **Speech** sends ASCII directly to the speech unit and shares a session with `--gsp`. The display stays unchanged. Spaces matter. **Send** adds no line ending. During playback, the console shows the time remaining and marks dropped input **Ignored (busy)**. Wait or click **Audio → Stop** before sending another command. **Host** marks direct traffic, including **Audio** previews and `say`.
 
-The log keeps the last 512 lines even while closed. **Text** and **Hex** also set the format for **Copy all**. Try **Display → Boot** to watch the sign send `@E+.` and receive `\r` from the speech unit.
+The log keeps the last 512 lines even while closed. **Text** highlights commands and shows their details. For example, `1B00450DTapiolaan` appears as **D  Store message 50 · Upper row · “Tapiolaan”**. Hover over a decoded line to see the original bytes. **Copy all** includes both. **Hex** shows and copies just the direction and hexadecimal bytes.
 
 ### Controller tools in the F1 panel
 

@@ -188,7 +188,7 @@ impl App {
 
     fn play_direct(&mut self, command: &[u8]) {
         let output = Gsp::default().send(command).unwrap();
-        self.platform.serial.direct(command, &output.serial);
+        self.platform.serial.direct(command, &output, false);
         self.play(output.recording().unwrap());
     }
 
@@ -237,10 +237,11 @@ impl App {
             log.ignored(&bytes);
             return Ok(Output::default());
         }
+        let directory = self.gsp.in_directory();
         let (output, received) = self.gsp.send_until_playback(&bytes).inspect_err(|_| {
-            log.direct(&bytes, &[]);
+            log.direct(&bytes, &Output::default(), directory);
         })?;
-        log.direct(&bytes[..received], &output.serial);
+        log.direct(&bytes[..received], &output, directory);
         log.ignored(&bytes[received..]);
         if !output.samples.is_empty() {
             let duration =

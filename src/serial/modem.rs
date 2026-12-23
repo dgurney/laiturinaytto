@@ -1,7 +1,7 @@
-use super::Request;
+use super::{Request, Summary};
 use crate::{
     controls::{self, ALIGN, FONTS, TRAINS},
-    machine::{Machine, Packet, decode_text},
+    machine::{ACK0, ACK1, Machine, NAK, Packet, checksum, decode_text},
     speech::{PHRASES, Phrase},
 };
 use eframe::egui::{self, ComboBox, Ui};
@@ -268,34 +268,95 @@ impl Composer {
     }
 }
 
+pub(super) fn from_station(bytes: &[u8]) -> Option<Summary> {
+    use Summary::Signal;
+    Some(match bytes {
+        b"01\x05" => Signal("Write request"),
+        b"00\x05" => Signal("Read request"),
+        b"\x04" => Signal("End of transmission"),
+        b"\x0401\x05" => Signal("End of transmission · Write request"),
+        b"\x0400\x05" => Signal("End of transmission · Read request"),
+        [0x10, b'1'] => Signal("Reply received"),
+        [2, body @ .., 3, bcc] if checksum(body) == *bcc => describe_command(body)?,
+        _ => return None,
+    })
+}
+
+pub(super) fn to_station(bytes: &[u8]) -> Option<Summary> {
+    use Summary::Signal;
+    Some(match bytes {
+        ACK0 => Signal("Ready to receive"),
+        ACK1 => Signal("Packet received"),
+        NAK => Summary::Error("Packet rejected"),
+        [0x7f, 0x7f, 4, 0x7f, 0x7f] => Signal("End of transmission"),
+        [0x7f, 0x7f, 2, body @ .., 3, bcc, 0x7f, 0x7f] if checksum(body) == *bcc => {
+            Signal("Controller reply")
+        }
+        _ => return None,
+    })
+}
+
+fn describe_command(body: &[u8]) -> Option<Summary> {
+    let (header, payload) = Packet::fields(body).ok()?;
+    let row = || ROWS[usize::from(header[0] - b'1')].1;
+    let face = || match header[1] {
+        b'1' => "both faces",
+        b'2' => "front",
+        _ => "rear",
+    };
+    let text = || decode_text(payload).replace('\t', "⇥");
+    let (action, mut detail) = match header[7] {
+        b'T' => {
+            let option = |options: &[(char, &'static str)], value: u8| {
+                options
+                    .iter()
+                    .find(|(key, _)| *key == char::from(value))
+                    .unwrap_or(&options[0])
+                    .1
+            };
+            let font = option(&FONTS, header[5]);
+            let align = option(&ALIGN, header[6]);
+            (
+                "T  Write text",
+                format!("· {} · {} · “{}” · {font} · {align}", row(), face(), text()),
+            )
+        }
+        b'D' => {
+            let key = std::str::from_utf8(&header[5..7]).ok()?;
+            (
+                "D  Store message",
+                format!("{key} · {} · “{}”", row(), text()),
+            )
+        }
+        b'N' if header[0] == b'0' => ("N  Clear", "· All rows · both faces".into()),
+        b'N' => ("N  Clear", format!("· {} · {}", row(), face())),
+        b'E' => (
+            "E  Departure",
+            format!(
+                "· {}",
+                describe_departure(std::str::from_utf8(payload).ok()?)?
+            ),
+        ),
+        b'S' => ("S  Select status", String::new()),
+        b'L' => ("L  Select last departure", String::new()),
+        _ => return None,
+    };
+    if matches!(header[7], b'S' | b'L' | b'N') && payload == b"00" {
+        if !detail.is_empty() {
+            detail.push(' ');
+        }
+        detail.push_str("· Resume timer updates");
+    }
+    Some(Summary::Command(action, detail))
+}
+
 pub(super) fn describe_reply(bytes: &[u8]) -> Option<String> {
     let reply = std::str::from_utf8(bytes).ok()?;
     if let Some(fields) = reply.strip_prefix("0200400L") {
         if fields == "0000000000" {
             return Some("No departure stored".into());
         }
-        if fields.len() != 12 || !fields.is_ascii() {
-            return None;
-        }
-        let train = TRAINS.get(fields[3..4].parse::<usize>().ok()?)?;
-        let blink = if &fields[2..3] == "1" {
-            " blinking"
-        } else {
-            ""
-        };
-        let speech = match &fields[8..10] {
-            code if code.starts_with('0') => "no speech",
-            code => PHRASES
-                .iter()
-                .find(|p| p.code == code)
-                .map_or(code, |p| p.name),
-        };
-        return Some(format!(
-            "Rows {} / {} · {} min · {train}{blink} · {speech}",
-            &fields[4..6],
-            &fields[6..8],
-            &fields[..2]
-        ));
+        return describe_departure(fields);
     }
     let status = reply.strip_prefix("02004")?;
     let (controller, speech) =
@@ -318,10 +379,58 @@ pub(super) fn describe_reply(bytes: &[u8]) -> Option<String> {
     Some(format!("Controller {controller} · Speech {speech}"))
 }
 
+fn describe_departure(fields: &str) -> Option<String> {
+    if fields.len() != 12 || !fields.is_ascii() {
+        return None;
+    }
+    let train = TRAINS.get(fields[3..4].parse::<usize>().ok()?)?;
+    let blink = if &fields[2..3] == "1" {
+        " blinking"
+    } else {
+        ""
+    };
+    let speech = match &fields[8..10] {
+        code if code.starts_with('0') => "no speech",
+        code => PHRASES
+            .iter()
+            .find(|p| p.code == code)
+            .map_or(code, |p| p.name),
+    };
+    Some(format!(
+        "Rows {} / {} · {} min · {train}{blink} · {speech}",
+        &fields[4..6],
+        &fields[6..8],
+        &fields[..2]
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{App, machine::Display};
+
+    #[test]
+    fn command_details_follow_the_controller_fields() {
+        for (body, expected) in [
+            (
+                "22000nmTM{kel{ ",
+                "T  Write text · Lower row · front · “Mäkelä ” · Normal · Centre",
+            ),
+            (
+                "11000blTAB",
+                "T  Write text · Upper row · both faces · “AB” · Capitals · Left",
+            ),
+            ("3300400N", "N  Clear · Minutes / train · rear"),
+            ("0200400N", "N  Clear · All rows · both faces"),
+            ("0200400S00", "S  Select status · Resume timer updates"),
+            ("0200400L", "L  Select last departure"),
+        ] {
+            let Some(Summary::Command(action, detail)) = describe_command(body.as_bytes()) else {
+                panic!("Missing command for {body}");
+            };
+            assert_eq!(format!("{action} {detail}").trim_end(), expected);
+        }
+    }
 
     #[test]
     fn text_and_clear_target_the_selected_row() {
