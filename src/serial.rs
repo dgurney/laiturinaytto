@@ -490,6 +490,10 @@ pub struct Monitor {
 const TITLE: &str = "Serial console";
 
 impl Monitor {
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
     pub fn open(&mut self, ctx: &egui::Context) {
         if self.open && !ctx.embed_viewports() {
             let id = egui::ViewportId::from_hash_of(TITLE);
@@ -708,6 +712,35 @@ mod tests {
             let (selected, command) = frame(vec![click(false)]);
             assert_eq!(command.as_deref(), Some(port.examples()[0].1));
             assert_eq!(selected.height(), menu.height());
+        }
+    }
+
+    #[test]
+    fn full_reset_preserves_only_console_visibility() {
+        let ctx = egui::Context::default();
+        for open in [false, true] {
+            let mut app = App::new(Default::default(), false);
+            if open {
+                app.monitor.open(&ctx);
+            }
+            app.monitor.hex = true;
+            app.monitor.console.composer.command = modem::Command::Raw;
+            app.monitor.console.modem = "12000bl".into();
+            assert!(app.monitor.console.submit().is_none());
+            assert!(!app.monitor.console.error.is_empty());
+            app.monitor.console.port = Port::Speech;
+            app.monitor.console.speech = "RL KP.".into();
+
+            app.full_reset(&ctx);
+
+            assert_eq!(app.monitor.is_open(), open);
+            assert!(!app.monitor.hex);
+            let console = &app.monitor.console;
+            assert!(console.port == Port::Modem);
+            assert!(console.composer.command == modem::Command::Text);
+            assert!(console.modem.is_empty());
+            assert!(console.speech.is_empty());
+            assert!(console.error.is_empty());
         }
     }
 

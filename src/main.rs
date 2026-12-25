@@ -154,6 +154,7 @@ impl App {
     }
 
     fn full_reset(&mut self, ctx: &egui::Context) {
+        let console_open = self.monitor.is_open();
         #[cfg(not(target_arch = "wasm32"))]
         let input = {
             if self.pinned {
@@ -166,6 +167,9 @@ impl App {
         };
         ctx.data_mut(|data| data.remove_by_type::<egui::text_edit::TextEditState>());
         *self = Self::new(Settings::default(), self.persist);
+        if console_open {
+            self.monitor.open(ctx);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.input = input;
